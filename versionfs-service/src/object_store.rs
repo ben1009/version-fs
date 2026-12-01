@@ -255,8 +255,6 @@ pub struct GcsObjectStoreConfig {
     service_account_path: Option<String>,
     workspace_transfer_limit: usize,
     service_transfer_limit: usize,
-    #[cfg(feature = "s3-emulator")]
-    local_emulator_endpoint: Option<String>,
 }
 
 impl GcsObjectStoreConfig {
@@ -268,8 +266,6 @@ impl GcsObjectStoreConfig {
             service_account_path: None,
             workspace_transfer_limit: DEFAULT_WORKSPACE_TRANSFER_LIMIT,
             service_transfer_limit: DEFAULT_SERVICE_TRANSFER_LIMIT,
-            #[cfg(feature = "s3-emulator")]
-            local_emulator_endpoint: None,
         }
     }
 
@@ -283,13 +279,6 @@ impl GcsObjectStoreConfig {
     pub fn with_transfer_limits(mut self, workspace_limit: usize, service_limit: usize) -> Self {
         self.workspace_transfer_limit = workspace_limit;
         self.service_transfer_limit = service_limit;
-        self
-    }
-
-    /// Enables a test-only local GCS HTTP emulator endpoint on `127.0.0.1`.
-    #[cfg(feature = "s3-emulator")]
-    pub fn with_local_emulator_endpoint(mut self, endpoint: impl Into<String>) -> Self {
-        self.local_emulator_endpoint = Some(endpoint.into());
         self
     }
 }
@@ -869,13 +858,10 @@ impl GcsObjectStore {
             config.service_transfer_limit,
         )?;
 
-        #[cfg(feature = "s3-emulator")]
-        if let Some(endpoint) = config.local_emulator_endpoint.as_deref() {
-            validate_local_emulator_endpoint(endpoint)?;
-        }
-
+        let endpoint = "https://storage.googleapis.com";
         let mut builder = GoogleCloudStorageBuilder::from_env()
             .with_bucket_name(&config.bucket)
+            .with_base_url(endpoint)
             .with_client_options(ClientOptions::new().with_allow_http(false));
         if let Some(sa_path) = config.service_account_path.as_deref() {
             if sa_path.trim().is_empty() {
@@ -885,25 +871,8 @@ impl GcsObjectStore {
             }
             builder = builder.with_service_account_path(sa_path);
         }
-        #[cfg(feature = "s3-emulator")]
-        if let Some(endpoint) = config.local_emulator_endpoint.as_deref() {
-            builder = builder
-                .with_url(endpoint)
-                .with_client_options(ClientOptions::new().with_allow_http(true));
-        }
 
-        #[cfg(feature = "s3-emulator")]
-        let endpoint_suffix = config
-            .local_emulator_endpoint
-            .as_deref()
-            .unwrap_or("https://storage.googleapis.com");
-        #[cfg(not(feature = "s3-emulator"))]
-        let endpoint_suffix = "https://storage.googleapis.com";
-
-        let backend_namespace = format!(
-            "gs://{endpoint_suffix}/{}/{}",
-            config.bucket, deployment_prefix
-        );
+        let backend_namespace = format!("gs://{endpoint}/{}/{}", config.bucket, deployment_prefix);
         let backend = builder
             .build()
             .map_err(|error| ObjectStoreError::InvalidConfiguration(error.to_string()))?;
@@ -2224,7 +2193,8 @@ mod tests {
         let gcs =
             GcsObjectStore::with_backend(Arc::clone(&backend) as Arc<dyn Backend>, "dep", 4, 8)
                 .unwrap();
-        let s3 = S3ObjectStore::with_backend(backend, "dep", 4, 8).unwrap();
+        let s3 = S3ObjectStore::with_backend(Arc::clone(&backend) as Arc<dyn Backend>, "dep", 4, 8)
+            .unwrap();
 
         let ws = workspace(9);
         assert_ne!(
@@ -2247,9 +2217,19 @@ mod tests {
 
         assert_eq!(gcs.get(ws, created.object_ref).await.unwrap(), encoded);
 
+        // Inject a lost PUT reply after commit; reconciliation must verify and reuse the committed
+        // object.
+        let encoded_unknown = versionfs_core::format::encode_object(
+            ObjectType::ArtifactBlob,
+            b"gcs unknown outcome payload",
+        )
+        .unwrap();
+        backend.set_put_fault(LOSE_PUT_REPLY_AFTER_COMMIT);
+        let reconciled = gcs.put(ws, &encoded_unknown).await.unwrap();
+        assert_eq!(reconciled.disposition, PutDisposition::Reused);
+
         let page = gcs.inventory_page(ws, None, 10).await.unwrap();
-        assert_eq!(page.entries.len(), 1);
-        assert_eq!(page.entries[0].object_id, created.object_ref.object_id);
+        assert_eq!(page.entries.len(), 2);
         assert!(page.next_cursor.is_none());
     }
 }

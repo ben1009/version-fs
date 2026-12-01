@@ -102,11 +102,6 @@ async fn gcs_conditional_create_verified_read_and_inventory() {
 
 fn conformance_store(bucket: String, prefix: String) -> GcsObjectStore {
     let config = GcsObjectStoreConfig::new(bucket, prefix);
-    #[cfg(feature = "s3-emulator")]
-    let config = match env::var("VERSIONFS_GCS_EMULATOR_ENDPOINT") {
-        Ok(endpoint) => config.with_local_emulator_endpoint(endpoint),
-        Err(_) => config,
-    };
     GcsObjectStore::connect(config).expect("GCS configuration and credentials must be valid")
 }
 
