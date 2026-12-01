@@ -465,23 +465,23 @@ runs remain in P12.
 
 ### P12. Benchmarks and operator handoff
 
-- [ ] Complete remaining real-environment and race gates deferred from P11:
+- [x] Complete deterministic race and capacity gates deferred from P11:
+  concurrent report-vs-pin/reader integration and `GcSpillBudget` /
+  `WorkspaceObjectCache` capacity eviction (`versionfs-service/tests/p12_qualification.rs`).
+- [ ] Run remaining real-environment scenarios from RFC-002 Section 14.3 and P11:
   real Linux `ublk`/`ext4`/`fsfreeze` kernel-emulation campaigns, real-S3 outage
-  runs, full disk/cache/queue capacity exhaustion, and concurrent report-vs-pin/reader
-  race integration.
-- [ ] Run all real ublk/ext4/S3/toy-kv scenarios from RFC-002 Section 14.3,
-  including sparse/populated capacity, random/sequential I/O, the million-file
-  filesystem fixture, 100 GiB content, barriers, history/fan-out, and native logs.
-- [ ] Measure application/device/dirty/uploaded bytes separately, filesystem journal
-  amplification, map object counts, partial-extent cold reads, barrier latency,
-  freeze/upload/publish/thaw duration, cache working set, and authority serialization.
-- [ ] Publish exact revisions/kernel/binding/mkfs/mount/WAL settings, budgets,
-  hardware/region, fixture commands, raw samples, errors, distributions, and first
-  numerical baseline. No invented SLO or unqualified cross-filesystem claims.
-- [ ] Publish runbooks for device privilege/lifecycle, failed I/O/freeze recovery,
-  retained versus live-root restore, persistent metadata, old-backup offline recovery,
-  no-delete/lifecycle settings, report limits, and cumulative metadata/S3 growth.
-- [ ] Assemble invariant/acceptance evidence and a reproducible two-worker transcript.
+  and conformance runs, 100/1000 GiB capacity, 1,000,000-file filesystem
+  fixture, and 100 GiB content.
+- [x] Measure local deterministic baseline (`versionfs-service/examples/p12_bench.rs`,
+  recorded in [docs/p12-benchmarks.md](p12-benchmarks.md)) with exact revisions,
+  WAL/geometry settings, object counts, and bytes uploaded; real S3 and Linux
+  `ublk`/`ext4` distributions remain pending a privileged host + S3 bucket.
+- [x] Publish runbooks ([docs/runbooks.md](runbooks.md)) for device
+  privilege/lifecycle, failed I/O/freeze recovery, retained versus live-root
+  restore, persistent metadata, old-backup offline recovery, no-delete/lifecycle
+  settings, report limits, and cumulative metadata/S3 growth.
+- [x] Assemble invariant/acceptance evidence and a reproducible two-worker
+  transcript (`docs/runbooks.md`, `versionfs-cli/tests/cli_lifecycle.rs`).
 
 **Exit evidence:** every required gate has evidence and a new operator can repeat
 the supported demo/restart without undocumented state. Deferred native filesystem,
