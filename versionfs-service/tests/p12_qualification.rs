@@ -435,9 +435,15 @@ fn p12_concurrent_report_vs_pin_and_read_preserves_snapshot_and_zero_deletions()
         "report1 must reflect pre-mutation snapshot where gen_victim was still retained"
     );
 
-    // `gen_victim` descriptor and objects must remain intact on disk (zero deletions), while a
+    // `gen_victim` descriptor and volume root must remain intact on disk (zero deletions), while a
     // subsequent report after `mark_generation_unretained` sees `unreachable_objects > 0`.
     assert!(map_store.get_ref(victim_seed.descriptor).unwrap().is_some());
+    assert!(
+        map_store
+            .get_ref(victim_seed.roots.volume)
+            .unwrap()
+            .is_some()
+    );
     let report2 = client
         .collect_report(
             OperationId::from_bytes(id16(38)),
@@ -463,36 +469,80 @@ fn p12_concurrent_report_vs_pin_and_read_preserves_snapshot_and_zero_deletions()
 
 #[test]
 fn p12_spill_budget_and_cache_capacity_exhaustion_preserve_writers_and_state() {
+    struct CountingMapStore {
+        inner: DirMapStore,
+        backing_gets: Arc<AtomicU64>,
+    }
+
+    impl MapObjectStore for CountingMapStore {
+        fn proof_scope(&self) -> ObjectStoreScopeId {
+            self.inner.proof_scope()
+        }
+
+        fn get(&self, id: ObjectId) -> Result<Option<Vec<u8>>, String> {
+            self.backing_gets.fetch_add(1, Ordering::Relaxed);
+            self.inner.get(id)
+        }
+
+        fn get_ref(&self, reference: ObjectRef) -> Result<Option<Vec<u8>>, String> {
+            self.backing_gets.fetch_add(1, Ordering::Relaxed);
+            self.inner.get_ref(reference)
+        }
+
+        fn put(&mut self, id: ObjectId, bytes: Vec<u8>) -> Result<(), String> {
+            self.inner.put(id, bytes)
+        }
+    }
+
     let dir = TempDir::new();
 
-    // 1. Tight GcSpillBudget shared between DiskSpillVisitedSet and DiskSpillWorkQueue returns
-    // GcError::SpillIo explicitly on disk-spill overflow.
-    let budget = GcSpillBudget::new(64);
+    // 1. Shared GcSpillBudget (112 bytes): each structure can spill once individually, but their
+    // combined spills hit `GcError::SpillIo` while preserving already-accepted entries.
+    let budget = GcSpillBudget::new(112);
     let mut visited =
         DiskSpillVisitedSet::new_with_budget(dir.0.join("visited"), 1, budget.clone()).unwrap();
-    let mut queue = DiskSpillWorkQueue::new_with_budget(dir.0.join("queue"), 1, budget).unwrap();
+    let mut queue =
+        DiskSpillWorkQueue::new_with_budget(dir.0.join("queue"), 1, budget.clone()).unwrap();
 
-    let mut saw_budget_err = false;
-    for i in 1..=64_u8 {
-        let obj = ObjectRef {
-            object_type: ObjectType::Extent,
-            object_id: ObjectId::from_bytes([i; 32]),
-            encoded_len: 4096,
-        };
-        if matches!(visited.insert(obj.object_id), Err(GcError::SpillIo(_)))
-            || matches!(queue.push(obj), Err(GcError::SpillIo(_)))
-        {
-            saw_budget_err = true;
+    let id1 = ObjectId::from_bytes([1; 32]);
+    let id2 = ObjectId::from_bytes([2; 32]);
+    assert!(visited.insert(id1).unwrap());
+    assert!(visited.insert(id2).unwrap());
+    let used_after_visited = budget.used_bytes();
+    assert!(used_after_visited > 0 && used_after_visited <= 112);
+
+    let obj1 = ObjectRef {
+        object_type: ObjectType::Extent,
+        object_id: ObjectId::from_bytes([11; 32]),
+        encoded_len: 4096,
+    };
+    let obj2 = ObjectRef {
+        object_type: ObjectType::Extent,
+        object_id: ObjectId::from_bytes([12; 32]),
+        encoded_len: 4096,
+    };
+    let obj3 = ObjectRef {
+        object_type: ObjectType::Extent,
+        object_id: ObjectId::from_bytes([13; 32]),
+        encoded_len: 4096,
+    };
+    queue.push(obj1).unwrap();
+    // Combined spills exceed 112 bytes and must fail with SpillIo without corrupting prior state.
+    let mut hit_err = false;
+    for candidate in [obj2, obj3] {
+        if matches!(queue.push(candidate), Err(GcError::SpillIo(_))) {
+            hit_err = true;
             break;
         }
     }
-    assert!(
-        saw_budget_err,
-        "tight GcSpillBudget must surface SpillIo budget exhaustion"
-    );
+    assert!(hit_err, "combined shared spill budget must return SpillIo");
+    assert!(visited.contains(&id1).unwrap());
+    assert!(visited.contains(&id2).unwrap());
+    let popped = queue.pop().unwrap();
+    assert!(popped == Some(obj1) || popped == Some(obj2));
 
-    // 2. WorkspaceObjectCache with a small 16 KiB capacity evicts older clean entries via LRU
-    // without losing objects in DirectoryObjectStore.
+    // 2. WorkspaceObjectCache with a 16 KiB capacity evicts LRU entries cleanly when exceeded
+    // while keeping refreshed MRU entries cached.
     let obj_dir = dir.0.join("objects");
     let cache_dir = dir.0.join("cache");
     let ws = WorkspaceId::from_bytes(id16(50));
@@ -500,23 +550,45 @@ fn p12_spill_budget_and_cache_capacity_exhaustion_preserve_writers_and_state() {
     let scope = backing.proof_scope();
 
     let mut refs = Vec::new();
-    for i in 0..8_u8 {
+    for i in 0..4_u8 {
         let payload = vec![i.wrapping_add(1); 4096];
         let encoded = encode_object(ObjectType::Extent, &payload).unwrap();
         let reference = ObjectRef::from_encoded(&encoded).unwrap();
         backing.put(reference.object_id, encoded).unwrap();
-        refs.push((reference, payload));
+        refs.push(reference);
     }
 
+    let backing_gets = Arc::new(AtomicU64::new(0));
+    let counting = CountingMapStore {
+        inner: backing,
+        backing_gets: Arc::clone(&backing_gets),
+    };
     let cache = WorkspaceObjectCache::open(&cache_dir, ws, scope, 16 * 1024).unwrap();
-    let cached = CachedMapStore::new(backing, cache).unwrap();
-    for (reference, _) in &refs {
-        let fetched = cached.get_ref(*reference).unwrap().unwrap();
-        assert_eq!(fetched.len(), reference.encoded_len as usize);
-    }
-    // Even after LRU eviction, every object remains cleanly readable through `CachedMapStore`.
-    for (reference, _) in &refs {
+    let cached = CachedMapStore::new(counting, cache).unwrap();
+
+    // Fill cache with 3 x ~4 KiB entries (0, 1, 2).
+    for reference in &refs[0..3] {
         let fetched = cached.get_ref(*reference).unwrap().unwrap();
         reference.verify(&fetched).unwrap();
     }
+    let gets_after_fill = backing_gets.load(Ordering::Relaxed);
+    assert_eq!(gets_after_fill, 3);
+
+    // Re-read entry 0 (cache hit -> refreshes LRU position so entry 1 becomes LRU).
+    let _ = cached.get_ref(refs[0]).unwrap().unwrap();
+    assert_eq!(backing_gets.load(Ordering::Relaxed), gets_after_fill);
+
+    // Insert entry 3 (~4 KiB) + 4th entry (~16.4 KiB > 16 KiB), forcing LRU eviction of entry 1.
+    let _ = cached.get_ref(refs[3]).unwrap().unwrap();
+    assert_eq!(backing_gets.load(Ordering::Relaxed), gets_after_fill + 1);
+
+    // Entry 0 (refreshed) remains a cache hit; entry 1 (LRU) was evicted and triggers a backing
+    // read.
+    let gets_before_mru = backing_gets.load(Ordering::Relaxed);
+    let _ = cached.get_ref(refs[0]).unwrap().unwrap();
+    assert_eq!(backing_gets.load(Ordering::Relaxed), gets_before_mru);
+
+    let fetched_1 = cached.get_ref(refs[1]).unwrap().unwrap();
+    refs[1].verify(&fetched_1).unwrap();
+    assert_eq!(backing_gets.load(Ordering::Relaxed), gets_before_mru + 1);
 }

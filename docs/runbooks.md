@@ -33,7 +33,7 @@ See [docs/cli-and-service.md](cli-and-service.md) for CLI/service flags and
 
 - **Live-root restore (latest acknowledged `FLUSH`/`FUA`)**: Reattach a fresh
   worker (`versionfs volume attach`) to the branch's current `VolumeRoot`.
-- **Retained Generation restore**: Fork a new branch (`versionfs branch fork`)
+- **Retained Generation restore**: Fork a new branch (`versionfs-cli branch create --name ... --base-generation ...`)
   from a retained `GenerationId` and attach a fresh writable device to the fork.
   An immutable Generation never absorbs journal-replay writes.
 
