@@ -7,9 +7,12 @@
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
+use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::list::{PaginatedListOptions, PaginatedListStore};
 use object_store::path::Path;
-use object_store::{Error as S3Error, GetOptions, ObjectStore as S3Store, PutMode, PutOptions};
+use object_store::{
+    ClientOptions, Error as S3Error, GetOptions, ObjectStore as S3Store, PutMode, PutOptions,
+};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
@@ -231,12 +234,62 @@ impl S3ObjectStoreConfig {
     }
 }
 
-/// S3-backed implementation of the immutable object API.
-pub struct S3ObjectStore {
+/// Shared remote immutable-object core parameterized by a [`Backend`] adapter.
+struct RemoteObjectStore {
     backend: Arc<dyn Backend>,
     deployment_prefix: String,
     backend_namespace: String,
     transfer_budget: TransferBudget,
+}
+
+/// S3-backed implementation of the immutable object API.
+pub struct S3ObjectStore {
+    core: RemoteObjectStore,
+}
+
+/// Configuration for [`GcsObjectStore`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GcsObjectStoreConfig {
+    bucket: String,
+    deployment_prefix: String,
+    service_account_path: Option<String>,
+    workspace_transfer_limit: usize,
+    service_transfer_limit: usize,
+}
+
+impl GcsObjectStoreConfig {
+    /// Creates configuration for a GCS bucket and isolated deployment prefix.
+    pub fn new(bucket: impl Into<String>, deployment_prefix: impl Into<String>) -> Self {
+        Self {
+            bucket: bucket.into(),
+            deployment_prefix: deployment_prefix.into(),
+            service_account_path: None,
+            workspace_transfer_limit: DEFAULT_WORKSPACE_TRANSFER_LIMIT,
+            service_transfer_limit: DEFAULT_SERVICE_TRANSFER_LIMIT,
+        }
+    }
+
+    /// Configures an explicit service-account JSON key path instead of ADC / GCE metadata.
+    pub fn with_service_account_path(mut self, path: impl Into<String>) -> Self {
+        self.service_account_path = Some(path.into());
+        self
+    }
+
+    /// Sets the bounded transfer concurrency for each workspace and service.
+    pub fn with_transfer_limits(mut self, workspace_limit: usize, service_limit: usize) -> Self {
+        self.workspace_transfer_limit = workspace_limit;
+        self.service_transfer_limit = service_limit;
+        self
+    }
+}
+
+/// Google Cloud Storage-backed implementation of the immutable object API.
+///
+/// Uses native GCS `ifGenerationMatch=0` preconditions (`PutMode::Create`),
+/// GCE Service Account / ADC authentication, and workspace-scoped keys without
+/// exposing any overwrite or delete operation.
+pub struct GcsObjectStore {
+    core: RemoteObjectStore,
 }
 
 /// Durable local-directory immutable object store for standalone `versionfsd`
@@ -579,8 +632,8 @@ impl BlockingS3MapObjectStore {
     /// Creates a workspace-scoped bridge for one S3 store and runtime.
     pub fn new(store: Arc<S3ObjectStore>, workspace_id: WorkspaceId, runtime: Handle) -> Self {
         let mut scope_input =
-            Vec::with_capacity(store.backend_namespace.len() + workspace_id.as_bytes().len());
-        scope_input.extend_from_slice(store.backend_namespace.as_bytes());
+            Vec::with_capacity(store.core.backend_namespace.len() + workspace_id.as_bytes().len());
+        scope_input.extend_from_slice(store.core.backend_namespace.as_bytes());
         scope_input.extend_from_slice(workspace_id.as_bytes());
         let digest = Sha256::digest(&scope_input);
         let scope = ObjectStoreScopeId::from_bytes(
@@ -761,12 +814,14 @@ impl S3ObjectStore {
             .map_err(|error| ObjectStoreError::InvalidConfiguration(error.to_string()))?;
 
         Ok(Self {
-            backend: Arc::new(S3Backend {
-                store: Arc::new(backend),
-            }),
-            deployment_prefix,
-            backend_namespace,
-            transfer_budget,
+            core: RemoteObjectStore {
+                backend: Arc::new(ObjectStoreCrateBackend {
+                    store: Arc::new(backend),
+                }),
+                deployment_prefix,
+                backend_namespace,
+                transfer_budget,
+            },
         })
     }
 
@@ -778,13 +833,81 @@ impl S3ObjectStore {
         service_limit: usize,
     ) -> Result<Self, ObjectStoreError> {
         Ok(Self {
-            backend,
-            deployment_prefix: normalize_prefix(deployment_prefix)?,
-            backend_namespace: format!("test://memory/{deployment_prefix}"),
-            transfer_budget: TransferBudget::new(workspace_limit, service_limit)?,
+            core: RemoteObjectStore {
+                backend,
+                deployment_prefix: normalize_prefix(deployment_prefix)?,
+                backend_namespace: format!("test://memory/{deployment_prefix}"),
+                transfer_budget: TransferBudget::new(workspace_limit, service_limit)?,
+            },
+        })
+    }
+}
+
+impl GcsObjectStore {
+    /// Connects to Google Cloud Storage using GCE Service Account metadata,
+    /// `GOOGLE_APPLICATION_CREDENTIALS`, or an explicit service-account path.
+    pub fn connect(config: GcsObjectStoreConfig) -> Result<Self, ObjectStoreError> {
+        let deployment_prefix = normalize_prefix(&config.deployment_prefix)?;
+        if config.bucket.is_empty() {
+            return Err(ObjectStoreError::InvalidConfiguration(
+                "bucket name must not be empty".to_owned(),
+            ));
+        }
+        let transfer_budget = TransferBudget::new(
+            config.workspace_transfer_limit,
+            config.service_transfer_limit,
+        )?;
+
+        let endpoint = "https://storage.googleapis.com";
+        let mut builder = GoogleCloudStorageBuilder::from_env()
+            .with_bucket_name(&config.bucket)
+            .with_base_url(endpoint)
+            .with_client_options(ClientOptions::new().with_allow_http(false));
+        if let Some(sa_path) = config.service_account_path.as_deref() {
+            if sa_path.trim().is_empty() {
+                return Err(ObjectStoreError::InvalidConfiguration(
+                    "service account path must not be empty".to_owned(),
+                ));
+            }
+            builder = builder.with_service_account_path(sa_path);
+        }
+
+        let backend_namespace = format!("gs://{endpoint}/{}/{}", config.bucket, deployment_prefix);
+        let backend = builder
+            .build()
+            .map_err(|error| ObjectStoreError::InvalidConfiguration(error.to_string()))?;
+
+        Ok(Self {
+            core: RemoteObjectStore {
+                backend: Arc::new(ObjectStoreCrateBackend {
+                    store: Arc::new(backend),
+                }),
+                deployment_prefix,
+                backend_namespace,
+                transfer_budget,
+            },
         })
     }
 
+    #[cfg(test)]
+    fn with_backend(
+        backend: Arc<dyn Backend>,
+        deployment_prefix: &str,
+        workspace_limit: usize,
+        service_limit: usize,
+    ) -> Result<Self, ObjectStoreError> {
+        Ok(Self {
+            core: RemoteObjectStore {
+                backend,
+                deployment_prefix: normalize_prefix(deployment_prefix)?,
+                backend_namespace: format!("gs://test/{deployment_prefix}"),
+                transfer_budget: TransferBudget::new(workspace_limit, service_limit)?,
+            },
+        })
+    }
+}
+
+impl RemoteObjectStore {
     fn workspace_prefix(&self, workspace_id: WorkspaceId) -> String {
         format!(
             "{}/workspaces/{workspace_id}/objects",
@@ -863,7 +986,7 @@ impl S3ObjectStore {
 }
 
 #[async_trait]
-impl ObjectStore for S3ObjectStore {
+impl ObjectStore for RemoteObjectStore {
     fn scope_id(&self, workspace_id: WorkspaceId) -> ObjectStoreScopeId {
         let mut scope_input =
             Vec::with_capacity(self.backend_namespace.len() + workspace_id.as_bytes().len());
@@ -1050,6 +1173,70 @@ impl ObjectStore for S3ObjectStore {
             entries,
             next_cursor,
         })
+    }
+}
+
+#[async_trait]
+impl ObjectStore for S3ObjectStore {
+    fn scope_id(&self, workspace_id: WorkspaceId) -> ObjectStoreScopeId {
+        self.core.scope_id(workspace_id)
+    }
+
+    async fn put(
+        &self,
+        workspace_id: WorkspaceId,
+        encoded_object: &[u8],
+    ) -> Result<StoredObject, ObjectStoreError> {
+        self.core.put(workspace_id, encoded_object).await
+    }
+
+    async fn get(
+        &self,
+        workspace_id: WorkspaceId,
+        expected: ObjectRef,
+    ) -> Result<Vec<u8>, ObjectStoreError> {
+        self.core.get(workspace_id, expected).await
+    }
+
+    async fn inventory_page(
+        &self,
+        workspace_id: WorkspaceId,
+        cursor: Option<&InventoryCursor>,
+        limit: usize,
+    ) -> Result<InventoryPage, ObjectStoreError> {
+        self.core.inventory_page(workspace_id, cursor, limit).await
+    }
+}
+
+#[async_trait]
+impl ObjectStore for GcsObjectStore {
+    fn scope_id(&self, workspace_id: WorkspaceId) -> ObjectStoreScopeId {
+        self.core.scope_id(workspace_id)
+    }
+
+    async fn put(
+        &self,
+        workspace_id: WorkspaceId,
+        encoded_object: &[u8],
+    ) -> Result<StoredObject, ObjectStoreError> {
+        self.core.put(workspace_id, encoded_object).await
+    }
+
+    async fn get(
+        &self,
+        workspace_id: WorkspaceId,
+        expected: ObjectRef,
+    ) -> Result<Vec<u8>, ObjectStoreError> {
+        self.core.get(workspace_id, expected).await
+    }
+
+    async fn inventory_page(
+        &self,
+        workspace_id: WorkspaceId,
+        cursor: Option<&InventoryCursor>,
+        limit: usize,
+    ) -> Result<InventoryPage, ObjectStoreError> {
+        self.core.inventory_page(workspace_id, cursor, limit).await
     }
 }
 
@@ -1319,12 +1506,12 @@ trait Backend: Send + Sync {
     ) -> Result<BackendPage, BackendError>;
 }
 
-struct S3Backend {
-    store: Arc<object_store::aws::AmazonS3>,
+struct ObjectStoreCrateBackend<S> {
+    store: Arc<S>,
 }
 
 #[async_trait]
-impl Backend for S3Backend {
+impl<S: S3Store + PaginatedListStore> Backend for ObjectStoreCrateBackend<S> {
     async fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<(), BackendError> {
         let path = Path::parse(key).map_err(|error| BackendError::Failed(error.to_string()))?;
         self.store
@@ -1794,7 +1981,7 @@ mod tests {
         let bytes = encoded(ObjectType::VolumeRoot, b"root");
         let reference = ObjectRef::from_encoded(&bytes).unwrap();
         store.put(workspace(1), &bytes).await.unwrap();
-        let key = store.object_key(workspace(1), reference);
+        let key = store.core.object_key(workspace(1), reference);
         backend.overwrite_raw(key, b"corrupt bytes".to_vec());
 
         assert!(matches!(
@@ -1979,5 +2166,70 @@ mod tests {
                 Err(ObjectStoreError::InvalidInventoryEntry(_))
             ));
         }
+    }
+
+    #[test]
+    fn gcs_config_rejects_empty_bucket_and_invalid_prefix() {
+        assert!(matches!(
+            GcsObjectStore::connect(GcsObjectStoreConfig::new("", "deployment")),
+            Err(ObjectStoreError::InvalidConfiguration(_))
+        ));
+        assert!(matches!(
+            GcsObjectStore::connect(GcsObjectStoreConfig::new("versionfs-test-1", "../bad")),
+            Err(ObjectStoreError::InvalidConfiguration(_))
+        ));
+        assert!(matches!(
+            GcsObjectStore::connect(
+                GcsObjectStoreConfig::new("versionfs-test-1", "deployment")
+                    .with_service_account_path("   ")
+            ),
+            Err(ObjectStoreError::InvalidConfiguration(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn gcs_put_reuses_identical_objects_reconciles_unknown_and_isolates_scope() {
+        let backend = Arc::new(MemoryBackend::default());
+        let gcs =
+            GcsObjectStore::with_backend(Arc::clone(&backend) as Arc<dyn Backend>, "dep", 4, 8)
+                .unwrap();
+        let s3 = S3ObjectStore::with_backend(Arc::clone(&backend) as Arc<dyn Backend>, "dep", 4, 8)
+            .unwrap();
+
+        let ws = workspace(9);
+        assert_ne!(
+            gcs.scope_id(ws),
+            s3.scope_id(ws),
+            "GCS and S3 namespaces must derive distinct scope IDs"
+        );
+
+        let encoded = versionfs_core::format::encode_object(
+            ObjectType::ArtifactBlob,
+            b"gcs unit test payload",
+        )
+        .unwrap();
+        let created = gcs.put(ws, &encoded).await.unwrap();
+        assert_eq!(created.disposition, PutDisposition::Created);
+
+        let reused = gcs.put(ws, &encoded).await.unwrap();
+        assert_eq!(reused.disposition, PutDisposition::Reused);
+        assert_eq!(reused.object_ref, created.object_ref);
+
+        assert_eq!(gcs.get(ws, created.object_ref).await.unwrap(), encoded);
+
+        // Inject a lost PUT reply after commit; reconciliation must verify and reuse the committed
+        // object.
+        let encoded_unknown = versionfs_core::format::encode_object(
+            ObjectType::ArtifactBlob,
+            b"gcs unknown outcome payload",
+        )
+        .unwrap();
+        backend.set_put_fault(LOSE_PUT_REPLY_AFTER_COMMIT);
+        let reconciled = gcs.put(ws, &encoded_unknown).await.unwrap();
+        assert_eq!(reconciled.disposition, PutDisposition::Reused);
+
+        let page = gcs.inventory_page(ws, None, 10).await.unwrap();
+        assert_eq!(page.entries.len(), 2);
+        assert!(page.next_cursor.is_none());
     }
 }
