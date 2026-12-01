@@ -721,6 +721,35 @@ mod tests {
             assert_eq!(inc_after_mismatch.as_u64(), inc1.as_u64() + 1);
         }
 
+        // 3. `AuthorityCommitOutcomeUnknownWithoutCommit`: requires `recover_engine()` during
+        //    in-place reconciliation, which must succeed because the scan snapshot was already
+        //    dropped before `transact`.
+        let unknown_without_commit_meta = root.join("unknown-without-commit-meta");
+        {
+            let failures = Arc::new(OneShotFailures::default());
+            let auth = ToyKvMetadataAuthority::open_with(
+                &unknown_without_commit_meta,
+                Arc::new(SystemMonotonicClock::default()),
+                failures.clone(),
+            )
+            .unwrap();
+            failures.arm(FailurePoint::AuthorityCommitOutcomeUnknownWithoutCommit);
+            let err = verify_or_bind_object_namespace(&auth, &store_a).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("object store namespace binding did not commit"),
+                "expected NotCommitted error after engine recovery, got: {err}"
+            );
+            assert!(auth.get(OBJECT_NAMESPACE_KEY).unwrap().is_none());
+
+            // Retrying initialization succeeds cleanly.
+            let _inc =
+                prepare_authority_with_store(&auth, &store_a, OperationId::from_bytes([13; 16]))
+                    .unwrap();
+            assert!(auth.get(OBJECT_NAMESPACE_KEY).unwrap().is_some());
+            assert!(verify_or_bind_object_namespace(&auth, &store_b).is_err());
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
