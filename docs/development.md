@@ -110,7 +110,7 @@ outside Cargo's installation registry.
 
 | Tool | Baseline |
 | --- | --- |
-| Rust | `nightly-2026-09-23` |
+| Rust | `nightly-2026-12-01` |
 | cargo-make | `0.37.24` |
 | cargo-nextest | `0.9.145` |
 | cargo-llvm-cov | `0.9.0` |
