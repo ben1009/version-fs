@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::net::TcpListener;
+use std::num::NonZeroUsize;
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -24,6 +25,7 @@ const OBJECT_NAMESPACE_KEY: &[u8] = b"\x01versionfs\x00\x01service/object_namesp
 const OBJECT_NAMESPACE_OP_ID: &[u8] = b"versionfsd/object_namespace/op";
 const OBJECT_NAMESPACE_OUTCOME_KEY: &[u8] =
     b"\x01versionfs\x00\x01service/object_namespace/outcome";
+const WORKSPACE_KEY_PREFIX: &[u8] = b"\x01versionfs\x00\x01workspace/";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ObjectBackendConfig {
@@ -218,33 +220,68 @@ fn verify_or_bind_object_namespace(
         .into());
     }
 
-    authority.transact(
-        MutationIdentity {
-            operation_id: OBJECT_NAMESPACE_OP_ID,
-            outcome_key: OBJECT_NAMESPACE_OUTCOME_KEY,
-        },
-        |txn| {
-            if let Some(existing) = txn.get(OBJECT_NAMESPACE_KEY)?
-                && existing != expected_bytes
-            {
-                return Err(MetadataError::Conflict);
+    let snapshot = authority.snapshot()?;
+    let existing_workspaces =
+        authority.scan_prefix(&snapshot, WORKSPACE_KEY_PREFIX, None, NonZeroUsize::MIN)?;
+    if !existing_workspaces.entries.is_empty() {
+        return Err(
+            "refusing to bind object store namespace on non-empty metadata without an explicit namespace record"
+                .into(),
+        );
+    }
+
+    let op_identity = MutationIdentity {
+        operation_id: OBJECT_NAMESPACE_OP_ID,
+        outcome_key: OBJECT_NAMESPACE_OUTCOME_KEY,
+    };
+    match authority.transact(op_identity, |txn| {
+        if let Some(existing) = txn.get(OBJECT_NAMESPACE_KEY)?
+            && existing != expected_bytes
+        {
+            return Err(MetadataError::Conflict);
+        }
+        txn.put(OBJECT_NAMESPACE_KEY, &expected_bytes)?;
+        txn.put(OBJECT_NAMESPACE_OUTCOME_KEY, &expected_bytes)?;
+        Ok(())
+    }) {
+        Ok(()) => Ok(()),
+        Err(MetadataError::UnknownOutcome { .. } | MetadataError::ReconciliationRequired { .. }) => {
+            match authority.reconcile_unknown(op_identity)? {
+                versionfs_core::metadata::ReconciledOutcome::Committed(committed) => {
+                    if committed == expected_bytes {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "object store namespace mismatch: metadata authority is already bound to a different object store backend/bucket/prefix (expected scope {expected_scope})"
+                        )
+                        .into())
+                    }
+                }
+                versionfs_core::metadata::ReconciledOutcome::NotCommitted => Err(
+                    "object store namespace binding did not commit; retry daemon startup".into(),
+                ),
             }
-            txn.put(OBJECT_NAMESPACE_KEY, &expected_bytes)?;
-            txn.put(OBJECT_NAMESPACE_OUTCOME_KEY, &expected_bytes)?;
-            Ok(())
-        },
-    ).map_err(|err| match err {
-        MetadataError::Conflict => format!(
+        }
+        Err(MetadataError::Conflict) => Err(format!(
             "object store namespace mismatch: metadata authority is already bound to a different object store backend/bucket/prefix (expected scope {expected_scope})"
         )
-        .into(),
-        other => Box::new(other) as Box<dyn std::error::Error>,
-    })
+        .into()),
+        Err(other) => Err(Box::new(other)),
+    }
+}
+
+fn prepare_authority_with_store(
+    authority: &ToyKvMetadataAuthority,
+    store: &dyn ObjectStore,
+    owner_op_id: OperationId,
+) -> Result<versionfs_core::control::OwnerIncarnation, Box<dyn std::error::Error>> {
+    verify_or_bind_object_namespace(authority, store)?;
+    Ok(start_authority_owner(authority, owner_op_id)?)
 }
 
 fn serve_with_store<O>(
     authority: Arc<ToyKvMetadataAuthority>,
-    incarnation: versionfs_core::control::OwnerIncarnation,
+    owner_op_id: OperationId,
     object_store: Arc<O>,
     rt: &tokio::runtime::Runtime,
     config: ServiceConfig,
@@ -253,7 +290,8 @@ fn serve_with_store<O>(
 where
     O: ObjectStore + Send + Sync + 'static,
 {
-    verify_or_bind_object_namespace(authority.as_ref(), object_store.as_ref())?;
+    let incarnation =
+        prepare_authority_with_store(authority.as_ref(), object_store.as_ref(), owner_op_id)?;
     let service = Arc::new(WorkspaceService::new(
         authority,
         incarnation,
@@ -321,17 +359,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
 
-    let authority = Arc::new(ToyKvMetadataAuthority::open(&parsed.metadata_dir)?);
     let op_id = parsed.owner_op_id.unwrap_or_else(random_operation_id);
-    let incarnation = start_authority_owner(authority.as_ref(), op_id)?;
-
     let mut config = ServiceConfig::new(parsed.auth_token.into_bytes());
     config.provenance_deny_principals = parsed.deny_provenance;
 
     match parsed.backend {
         ObjectBackendConfig::Directory { object_dir } => {
             let store = Arc::new(DirectoryObjectStore::open(&object_dir)?);
-            serve_with_store(authority, incarnation, store, &rt, config, &parsed.listen)
+            let authority = Arc::new(ToyKvMetadataAuthority::open(&parsed.metadata_dir)?);
+            serve_with_store(authority, op_id, store, &rt, config, &parsed.listen)
         }
         ObjectBackendConfig::Gcs {
             bucket,
@@ -343,7 +379,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 gcs_cfg = gcs_cfg.with_service_account_path(path);
             }
             let store = Arc::new(GcsObjectStore::connect(gcs_cfg)?);
-            serve_with_store(authority, incarnation, store, &rt, config, &parsed.listen)
+            let authority = Arc::new(ToyKvMetadataAuthority::open(&parsed.metadata_dir)?);
+            serve_with_store(authority, op_id, store, &rt, config, &parsed.listen)
         }
         ObjectBackendConfig::S3 {
             bucket,
@@ -351,7 +388,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let s3_cfg = S3ObjectStoreConfig::new(bucket, deployment_prefix);
             let store = Arc::new(S3ObjectStore::connect(s3_cfg)?);
-            serve_with_store(authority, incarnation, store, &rt, config, &parsed.listen)
+            let authority = Arc::new(ToyKvMetadataAuthority::open(&parsed.metadata_dir)?);
+            serve_with_store(authority, op_id, store, &rt, config, &parsed.listen)
         }
     }
 }
@@ -595,6 +633,86 @@ mod tests {
             let _ = start_authority_owner(&auth, OperationId::from_bytes([2; 16])).unwrap();
             assert!(verify_or_bind_object_namespace(&auth, &store_a).is_ok());
             assert!(verify_or_bind_object_namespace(&auth, &store_b).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_or_bind_rejects_legacy_non_empty_metadata_and_preserves_owner_on_mismatch() {
+        use versionfs_core::fault::{FailurePoint, OneShotFailures};
+        use versionfs_core::time::SystemMonotonicClock;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "versionfsd-legacy-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+
+        let store_a = DirectoryObjectStore::open(root.join("obj-a")).unwrap();
+        let store_b = DirectoryObjectStore::open(root.join("obj-b")).unwrap();
+
+        // 1. Legacy non-empty metadata (has a `workspace/` key, no namespace key) -> refuse
+        //    auto-bind.
+        let legacy_meta = root.join("legacy-meta");
+        {
+            let auth = ToyKvMetadataAuthority::open(&legacy_meta).unwrap();
+            let ws_key = [WORKSPACE_KEY_PREFIX, &[7_u8; 16]].concat();
+            auth.transact(
+                MutationIdentity {
+                    operation_id: b"legacy-ws-op",
+                    outcome_key: b"legacy-ws-outcome",
+                },
+                |txn| {
+                    txn.put(&ws_key, b"legacy-workspace-record")?;
+                    txn.put(b"legacy-ws-outcome", b"ok")?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(verify_or_bind_object_namespace(&auth, &store_a).is_err());
+            assert!(auth.get(OBJECT_NAMESPACE_KEY).unwrap().is_none());
+        }
+
+        // 2. Namespace commit reply lost (`AuthorityAfterCommitBeforeReply`) -> reconciles in-place
+        //    and on reopen recovers original binding; subsequent mismatched backend startup leaves
+        //    OwnerIncarnation unchanged.
+        let reply_lost_meta = root.join("reply-lost-meta");
+        {
+            let failures = Arc::new(OneShotFailures::default());
+            let auth = ToyKvMetadataAuthority::open_with(
+                &reply_lost_meta,
+                Arc::new(SystemMonotonicClock::default()),
+                failures.clone(),
+            )
+            .unwrap();
+            failures.arm(FailurePoint::AuthorityAfterCommitBeforeReply);
+            // `verify_or_bind_object_namespace` reconciles `UnknownOutcome` cleanly.
+            verify_or_bind_object_namespace(&auth, &store_a).unwrap();
+        }
+        let inc1 = {
+            let auth = ToyKvMetadataAuthority::open(&reply_lost_meta).unwrap();
+            // Restart recovers the committed binding and advances owner to inc1.
+            prepare_authority_with_store(&auth, &store_a, OperationId::from_bytes([10; 16]))
+                .unwrap()
+        };
+
+        // Restarting with mismatched Store B must fail BEFORE advancing OwnerIncarnation.
+        {
+            let auth = ToyKvMetadataAuthority::open(&reply_lost_meta).unwrap();
+            assert!(
+                prepare_authority_with_store(&auth, &store_b, OperationId::from_bytes([11; 16]))
+                    .is_err()
+            );
+            let inc_after_mismatch =
+                prepare_authority_with_store(&auth, &store_a, OperationId::from_bytes([12; 16]))
+                    .unwrap();
+            // Only ONE owner advance occurred (for the valid Store A startup), not two.
+            assert_eq!(inc_after_mismatch.as_u64(), inc1.as_u64() + 1);
         }
 
         let _ = std::fs::remove_dir_all(&root);
