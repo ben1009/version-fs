@@ -220,10 +220,16 @@ fn verify_or_bind_object_namespace(
         .into());
     }
 
-    let snapshot = authority.snapshot()?;
-    let existing_workspaces =
-        authority.scan_prefix(&snapshot, WORKSPACE_KEY_PREFIX, None, NonZeroUsize::MIN)?;
-    if !existing_workspaces.entries.is_empty() {
+    let has_existing_workspaces = {
+        let snapshot = authority.snapshot()?;
+        !authority
+            .scan_prefix(&snapshot, WORKSPACE_KEY_PREFIX, None, NonZeroUsize::MIN)?
+            .entries
+            .is_empty()
+    };
+    if has_existing_workspaces {
+        // Populated metadata from earlier pre-namespace builds is intentionally unsupported;
+        // fail closed rather than risking binding existing workspaces to the wrong object store.
         return Err(
             "refusing to bind object store namespace on non-empty metadata without an explicit namespace record"
                 .into(),
