@@ -74,24 +74,46 @@ See [docs/cli-and-service.md](cli-and-service.md) for CLI/service flags and
 
 ## 8. Reproducible Two-Worker Transcript
 
-The end-to-end two-worker CLI workflow (verified against `versionfsd` +
-`ToyKvMetadataAuthority` + `DirectoryObjectStore` in
-`versionfs-cli/tests/cli_lifecycle.rs`) follows this sequence:
+An executable end-to-end script matching `versionfs-cli/tests/cli_lifecycle.rs` is
+provided at [scripts/two-worker-demo.sh](../scripts/two-worker-demo.sh):
 
 ```bash
-# Start authority + object service
-versionfsd --meta-dir /var/lib/versionfs/meta --object-dir /var/lib/versionfs/objects --listen 127.0.0.1:7700
+./scripts/two-worker-demo.sh
+```
 
-# Worker A: create workspace, acquire writer, attach, checkpoint with provenance, inspect, collect report
-versionfs --endpoint 127.0.0.1:7700 workspace create --branch-name main --capacity-bytes 67108864
-versionfs --endpoint 127.0.0.1:7700 writer acquire --branch-id <MAIN_BRANCH_ID>
-versionfs --endpoint 127.0.0.1:7700 volume attach --branch-id <MAIN_BRANCH_ID> --writer-epoch <EPOCH> --grant-id <GRANT_ID>
-versionfs --endpoint 127.0.0.1:7700 checkpoint --branch-id <MAIN_BRANCH_ID> --mode block_cut --reason "handoff"
-versionfs --endpoint 127.0.0.1:7700 generation provenance --generation-id <GEN_ID>
-versionfs --endpoint 127.0.0.1:7700 report collect
+The script performs the following exact CLI sequence against `versionfsd`
+(`ToyKvMetadataAuthority` + `DirectoryObjectStore`):
 
-# Worker B (clean cache): fork from published Generation and attach
-versionfs --endpoint 127.0.0.1:7700 branch fork --branch-name worker-b --base-generation <GEN_ID>
-versionfs --endpoint 127.0.0.1:7700 writer acquire --branch-id <FORK_BRANCH_ID>
-versionfs --endpoint 127.0.0.1:7700 volume attach --branch-id <FORK_BRANCH_ID> --writer-epoch <EPOCH_B> --grant-id <GRANT_B>
+```bash
+versionfsd --metadata-dir "$META_DIR" --object-dir "$OBJ_DIR" --listen tcp://127.0.0.1:0 --auth-token "$AUTH_TOKEN"
+
+# Worker A: create workspace, start volume server, write/flush, checkpoint, inspect provenance, collect report
+versionfs-cli --endpoint "$ENDPOINT" --workspace-id "$WS_ID" --principal-id "$PRINCIPAL_ID" --auth-token "$AUTH_TOKEN" \
+  workspace create --capacity-bytes 131072
+versionfs-cli --endpoint "$ENDPOINT" --workspace-id "$WS_ID" --principal-id "$PRINCIPAL_ID" --auth-token "$AUTH_TOKEN" \
+  volume serve --branch-id "$MAIN_BRANCH_ID" --cache-dir "$CACHE_A" --journal-dir "$JOURNAL_A" --capture-dir "$CAPTURE_A" --control-socket "$SOCK_A"
+versionfs-cli --endpoint "$ENDPOINT" --workspace-id "$WS_ID" --principal-id "$PRINCIPAL_ID" --auth-token "$AUTH_TOKEN" \
+  volume write --control-socket "$SOCK_A" --offset 0 --data-hex "$DATA_HEX"
+versionfs-cli --endpoint "$ENDPOINT" --workspace-id "$WS_ID" --principal-id "$PRINCIPAL_ID" --auth-token "$AUTH_TOKEN" \
+  volume flush --control-socket "$SOCK_A"
+versionfs-cli --endpoint "$ENDPOINT" --workspace-id "$WS_ID" --principal-id "$PRINCIPAL_ID" --auth-token "$AUTH_TOKEN" \
+  checkpoint create --control-socket "$SOCK_A" --mode block_cut --actor agent-a --reason "two-worker-demo"
+versionfs-cli --endpoint "$ENDPOINT" --workspace-id "$WS_ID" --principal-id "$PRINCIPAL_ID" --auth-token "$AUTH_TOKEN" \
+  generation inspect-provenance --generation-id "$G1_ID"
+versionfs-cli --endpoint "$ENDPOINT" --workspace-id "$WS_ID" --principal-id "$PRINCIPAL_ID" --auth-token "$AUTH_TOKEN" \
+  report collect
+versionfs-cli --endpoint "$ENDPOINT" --workspace-id "$WS_ID" --principal-id "$PRINCIPAL_ID" --auth-token "$AUTH_TOKEN" \
+  volume detach --control-socket "$SOCK_A" --branch-id "$MAIN_BRANCH_ID"
+
+# Worker B (clean cache): fork from G1, acquire writer, attach, serve, and verify bytes
+versionfs-cli --endpoint "$ENDPOINT" --workspace-id "$WS_ID" --principal-id "$PRINCIPAL_ID" --auth-token "$AUTH_TOKEN" \
+  branch create --name worker-b --base-generation "$G1_ID"
+versionfs-cli --endpoint "$ENDPOINT" --workspace-id "$WS_ID" --principal-id "$PRINCIPAL_ID" --auth-token "$AUTH_TOKEN" \
+  writer acquire --branch-id "$FORK_BRANCH_ID" --expected-revision "$FORK_REV" --expected-writer-epoch "$FORK_EPOCH"
+versionfs-cli --endpoint "$ENDPOINT" --workspace-id "$WS_ID" --principal-id "$PRINCIPAL_ID" --auth-token "$AUTH_TOKEN" \
+  volume attach --branch-id "$FORK_BRANCH_ID" --expected-revision "$FORK_REV"
+versionfs-cli --endpoint "$ENDPOINT" --workspace-id "$WS_ID" --principal-id "$PRINCIPAL_ID" --auth-token "$AUTH_TOKEN" \
+  volume serve --branch-id "$FORK_BRANCH_ID" --cache-dir "$CACHE_B" --journal-dir "$JOURNAL_B" --capture-dir "$CAPTURE_B" --control-socket "$SOCK_B"
+versionfs-cli --endpoint "$ENDPOINT" --workspace-id "$WS_ID" --principal-id "$PRINCIPAL_ID" --auth-token "$AUTH_TOKEN" \
+  volume read --control-socket "$SOCK_B" --offset 0 --length 4096
 ```

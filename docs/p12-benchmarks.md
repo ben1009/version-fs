@@ -28,22 +28,27 @@ development host.
 ```json
 {
   "virtual_capacity_bytes": 67108864,
-  "random_4k_volatile_128_us": 3296,
-  "flush_after_random_us": 18849,
+  "application_write_bytes": 1572864,
+  "random_4k_volatile_128_us": 2141,
+  "flush_after_random_us": 17129,
   "flush_object_puts": 26,
-  "flush_uploaded_bytes": 1575198,
-  "seq_64k_x16_with_fua_us": 2660,
-  "checkpoint_block_cut_us": 1982,
-  "checkpoint_simulated_freeze_us": 1825,
-  "checkpoint_simulated_unmount_us": 1847,
-  "fork_25_branches_us": 1205,
-  "cold_descriptor_get_us": 15,
+  "flush_object_put_attempt_bytes": 1575198,
+  "flush_newly_stored_bytes": 1575198,
+  "flush_reused_object_count": 0,
+  "seq_64k_x16_non_dedup_with_fua_us": 5926,
+  "seq_object_put_attempt_bytes": 1051710,
+  "seq_newly_stored_bytes": 1051710,
+  "checkpoint_block_cut_us": 2832,
+  "checkpoint_simulated_freeze_us": 2691,
+  "checkpoint_simulated_unmount_us": 2697,
+  "fork_25_branches_us": 2552,
+  "cold_descriptor_get_us": 21,
   "cold_backend_gets": 1,
   "warm_descriptor_get_us": 4,
   "warm_backend_gets": 0,
-  "gc_report_us": 1951,
-  "gc_report_observed_objects": 39,
-  "gc_report_marked_objects": 37
+  "gc_report_us": 2982,
+  "gc_report_observed_objects": 54,
+  "gc_report_marked_objects": 52
 }
 ```
 

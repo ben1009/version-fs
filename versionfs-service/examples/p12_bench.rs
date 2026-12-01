@@ -37,7 +37,7 @@ use versionfs_sdk::{
 };
 use versionfs_service::{
     gc_report::run_mark_only_report,
-    object_store::{DirectoryObjectStore, ObjectStore, ObjectStoreError},
+    object_store::{DirectoryObjectStore, ObjectStore, ObjectStoreError, PutDisposition},
     toy_kv_metadata::ToyKvMetadataAuthority,
 };
 
@@ -78,7 +78,9 @@ struct BenchDirStore {
     ws: WorkspaceId,
     scope: ObjectStoreScopeId,
     puts: Arc<AtomicU64>,
-    put_bytes: Arc<AtomicU64>,
+    put_attempt_bytes: Arc<AtomicU64>,
+    newly_stored_bytes: Arc<AtomicU64>,
+    reused_objects: Arc<AtomicU64>,
     gets: Arc<AtomicU64>,
 }
 
@@ -98,8 +100,25 @@ impl BenchDirStore {
             ws,
             scope,
             puts: Arc::new(AtomicU64::new(0)),
-            put_bytes: Arc::new(AtomicU64::new(0)),
+            put_attempt_bytes: Arc::new(AtomicU64::new(0)),
+            newly_stored_bytes: Arc::new(AtomicU64::new(0)),
+            reused_objects: Arc::new(AtomicU64::new(0)),
             gets: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn record_put(&self, bytes_len: u64, disposition: PutDisposition) {
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        self.put_attempt_bytes
+            .fetch_add(bytes_len, Ordering::Relaxed);
+        match disposition {
+            PutDisposition::Created => {
+                self.newly_stored_bytes
+                    .fetch_add(bytes_len, Ordering::Relaxed);
+            }
+            PutDisposition::Reused => {
+                self.reused_objects.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -127,25 +146,22 @@ impl MapObjectStore for BenchDirStore {
         if reference.object_id != id {
             return Err("incorrect object identity".to_owned());
         }
-        self.puts.fetch_add(1, Ordering::Relaxed);
-        self.put_bytes
-            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        self.rt
+        let stored = self
+            .rt
             .block_on(self.inner.put(self.ws, &bytes))
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.record_put(bytes.len() as u64, stored.disposition);
+        Ok(())
     }
 }
 
 impl DurableObjectStore for BenchDirStore {
     fn put_durable(&mut self, reference: ObjectRef, encoded: &[u8]) -> Result<(), String> {
-        self.puts.fetch_add(1, Ordering::Relaxed);
-        self.put_bytes
-            .fetch_add(encoded.len() as u64, Ordering::Relaxed);
-        self.rt
+        let stored = self
+            .rt
             .block_on(self.inner.put(self.ws, encoded))
-            .map(|_| ())
             .map_err(|e| e.to_string())?;
+        self.record_put(encoded.len() as u64, stored.disposition);
         let _ = reference;
         Ok(())
     }
@@ -236,8 +252,9 @@ fn main() {
     )
     .unwrap();
 
-    // 1. Raw writes: 128 x 4 KiB random writes (volatile) vs FLUSH, and 16 x 64 KiB sequential
-    //    writes + FUA.
+    // 1. Raw writes: 128 x 4 KiB random writes (volatile) vs FLUSH, and 16 x 64 KiB distinct
+    //    non-deduplicating sequential writes + FUA.
+    let mut app_write_bytes = 0_u64;
     let t0 = Instant::now();
     for i in 0..128_u64 {
         let offset = ((i * 17) % 512) * 4096;
@@ -247,28 +264,40 @@ fn main() {
             fua: false,
         })
         .unwrap();
+        app_write_bytes += 4096;
     }
     let random_4k_volatile_us = t0.elapsed().as_micros();
 
     let puts_before = store.puts.load(Ordering::Relaxed);
-    let bytes_before = store.put_bytes.load(Ordering::Relaxed);
+    let attempt_before = store.put_attempt_bytes.load(Ordering::Relaxed);
+    let newly_before = store.newly_stored_bytes.load(Ordering::Relaxed);
+    let reused_before = store.reused_objects.load(Ordering::Relaxed);
     let t_flush = Instant::now();
     vol.dispatch(BlockRequest::Flush).unwrap();
     let flush_after_random_us = t_flush.elapsed().as_micros();
     let flush_puts = store.puts.load(Ordering::Relaxed) - puts_before;
-    let flush_bytes = store.put_bytes.load(Ordering::Relaxed) - bytes_before;
+    let flush_attempt_bytes = store.put_attempt_bytes.load(Ordering::Relaxed) - attempt_before;
+    let flush_newly_stored_bytes = store.newly_stored_bytes.load(Ordering::Relaxed) - newly_before;
+    let flush_reused_count = store.reused_objects.load(Ordering::Relaxed) - reused_before;
 
+    let seq_attempt_before = store.put_attempt_bytes.load(Ordering::Relaxed);
+    let seq_newly_before = store.newly_stored_bytes.load(Ordering::Relaxed);
     let t_seq = Instant::now();
     for i in 0..16_u64 {
         let offset = 32 * u64::from(EXTENT_BYTES) + i * u64::from(EXTENT_BYTES);
+        let payload = vec![(i as u8).wrapping_add(1); EXTENT_BYTES as usize];
         vol.dispatch(BlockRequest::Write {
             offset,
-            data: &vec![0xB2; EXTENT_BYTES as usize],
+            data: &payload,
             fua: i == 15,
         })
         .unwrap();
+        app_write_bytes += u64::from(EXTENT_BYTES);
     }
     let seq_64k_with_final_fua_us = t_seq.elapsed().as_micros();
+    let seq_attempt_bytes = store.put_attempt_bytes.load(Ordering::Relaxed) - seq_attempt_before;
+    let seq_newly_stored_bytes =
+        store.newly_stored_bytes.load(Ordering::Relaxed) - seq_newly_before;
 
     // 2. Checkpoint modes: BlockCut vs FilesystemFrozen vs FilesystemCleanUnmount (no-change /
     //    small delta).
@@ -365,13 +394,18 @@ fn main() {
     let gc_report_us = t_rep.elapsed().as_micros();
 
     println!(
-        "{{\n  \"virtual_capacity_bytes\": {},\n  \"random_4k_volatile_128_us\": {},\n  \"flush_after_random_us\": {},\n  \"flush_object_puts\": {},\n  \"flush_uploaded_bytes\": {},\n  \"seq_64k_x16_with_fua_us\": {},\n  \"checkpoint_block_cut_us\": {},\n  \"checkpoint_simulated_freeze_us\": {},\n  \"checkpoint_simulated_unmount_us\": {},\n  \"fork_25_branches_us\": {},\n  \"cold_descriptor_get_us\": {},\n  \"cold_backend_gets\": {},\n  \"warm_descriptor_get_us\": {},\n  \"warm_backend_gets\": {},\n  \"gc_report_us\": {},\n  \"gc_report_observed_objects\": {},\n  \"gc_report_marked_objects\": {}\n}}",
+        "{{\n  \"virtual_capacity_bytes\": {},\n  \"application_write_bytes\": {},\n  \"random_4k_volatile_128_us\": {},\n  \"flush_after_random_us\": {},\n  \"flush_object_puts\": {},\n  \"flush_object_put_attempt_bytes\": {},\n  \"flush_newly_stored_bytes\": {},\n  \"flush_reused_object_count\": {},\n  \"seq_64k_x16_non_dedup_with_fua_us\": {},\n  \"seq_object_put_attempt_bytes\": {},\n  \"seq_newly_stored_bytes\": {},\n  \"checkpoint_block_cut_us\": {},\n  \"checkpoint_simulated_freeze_us\": {},\n  \"checkpoint_simulated_unmount_us\": {},\n  \"fork_25_branches_us\": {},\n  \"cold_descriptor_get_us\": {},\n  \"cold_backend_gets\": {},\n  \"warm_descriptor_get_us\": {},\n  \"warm_backend_gets\": {},\n  \"gc_report_us\": {},\n  \"gc_report_observed_objects\": {},\n  \"gc_report_marked_objects\": {}\n}}",
         capacity_bytes,
+        app_write_bytes,
         random_4k_volatile_us,
         flush_after_random_us,
         flush_puts,
-        flush_bytes,
+        flush_attempt_bytes,
+        flush_newly_stored_bytes,
+        flush_reused_count,
         seq_64k_with_final_fua_us,
+        seq_attempt_bytes,
+        seq_newly_stored_bytes,
         block_cut_us,
         simulated_freeze_us,
         simulated_unmount_us,

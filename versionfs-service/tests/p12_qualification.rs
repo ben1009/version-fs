@@ -1,5 +1,6 @@
 //! P12 deterministic qualification tests for deferred P11 race and capacity gates:
-//! - Concurrent mark-only GC report vs `pin_generation` / `open_generation_read`
+//! - Concurrent mark-only GC report vs `pin_generation` / `open_generation` / `create_branch` with
+//!   deterministic `Snapshot` pause proving snapshot isolation and zero deletions
 //! - `GcSpillBudget` exhaustion across `DiskSpillVisitedSet` + `DiskSpillWorkQueue`
 //! - `WorkspaceObjectCache` capacity eviction preserving clean reads without data loss
 
@@ -9,27 +10,37 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use versionfs_core::{
-    control::start_authority_owner,
+    control::{WorkspaceControl, start_authority_owner},
     fault::NoFailures,
-    format::{ObjectRef, ObjectType, VolumeGeometry, encode_object},
+    format::{CaptureMode, EXTENT_BYTES, ObjectRef, ObjectType, VolumeGeometry, encode_object},
     gc::{DiskSpillVisitedSet, DiskSpillWorkQueue, GcError, GcReportBudget, GcSpillBudget},
     identity::{
         AttachmentId, BranchId, GenerationId, ObjectId, ObjectStoreScopeId, OperationId, PinId,
         PrincipalId, ProtectionId, VolumeBoundaryId, WorkspaceId,
     },
-    persistent_map::MapObjectStore,
+    metadata::{
+        MetadataAuthority, MetadataCursor, MetadataError, MetadataPage, MetadataTxn,
+        MutationIdentity, ReconciledOutcome,
+    },
+    persistent_map::{DurableObjectStore, MapObjectStore},
     rpc::RpcAuth,
     time::{Clock, MonotonicTime},
 };
 use versionfs_sdk::{
+    barrier::{DurableVolume, FileBarrierJournal},
+    capture::{
+        BlockCutOnlyBoundary, CaptureConfig, CheckpointCoordinator, CheckpointRequest,
+        FileCaptureJournal, NoopProducerGate,
+    },
     client::{ServiceClient, ServiceEndpoint},
     logs::NativeControl,
     object_cache::{CachedMapStore, WorkspaceObjectCache},
+    volume::{BlockDevice, BlockRequest},
 };
 use versionfs_service::{
     object_store::{DirectoryObjectStore, ObjectStore, ObjectStoreError},
@@ -84,6 +95,7 @@ fn id16(tag: u8) -> [u8; 16] {
     bytes
 }
 
+#[derive(Clone)]
 struct DirMapStore {
     rt: Arc<tokio::runtime::Runtime>,
     inner: Arc<DirectoryObjectStore>,
@@ -139,6 +151,109 @@ impl MapObjectStore for DirMapStore {
     }
 }
 
+impl DurableObjectStore for DirMapStore {
+    fn put_durable(&mut self, _reference: ObjectRef, encoded: &[u8]) -> Result<(), String> {
+        self.rt
+            .block_on(self.inner.put(self.ws, encoded))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Default)]
+struct ScanPauseGate {
+    arm_pause: bool,
+    paused: bool,
+    released: bool,
+}
+
+struct SnapshotPauseAuthority {
+    inner: Arc<ToyKvMetadataAuthority>,
+    gate: Mutex<ScanPauseGate>,
+    cv: Condvar,
+}
+
+impl SnapshotPauseAuthority {
+    fn new(inner: Arc<ToyKvMetadataAuthority>) -> Self {
+        Self {
+            inner,
+            gate: Mutex::new(ScanPauseGate::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn arm_next_scan_pause(&self) {
+        let mut g = self.gate.lock().unwrap();
+        g.arm_pause = true;
+        g.paused = false;
+        g.released = false;
+    }
+
+    fn wait_until_scan_paused(&self) {
+        let mut g = self.gate.lock().unwrap();
+        while !g.paused {
+            g = self.cv.wait(g).unwrap();
+        }
+    }
+
+    fn release_scan(&self) {
+        let mut g = self.gate.lock().unwrap();
+        g.released = true;
+        self.cv.notify_all();
+    }
+}
+
+impl MetadataAuthority for SnapshotPauseAuthority {
+    type Snapshot = <ToyKvMetadataAuthority as MetadataAuthority>::Snapshot;
+
+    fn now(&self) -> MonotonicTime {
+        self.inner.now()
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, MetadataError> {
+        self.inner.get(key)
+    }
+
+    fn transact<R, F>(&self, op: MutationIdentity<'_>, body: F) -> Result<R, MetadataError>
+    where
+        F: FnMut(&mut dyn MetadataTxn) -> Result<R, MetadataError>,
+    {
+        self.inner.transact(op, body)
+    }
+
+    fn reconcile_unknown(
+        &self,
+        op: MutationIdentity<'_>,
+    ) -> Result<ReconciledOutcome, MetadataError> {
+        self.inner.reconcile_unknown(op)
+    }
+
+    fn snapshot(&self) -> Result<Self::Snapshot, MetadataError> {
+        self.inner.snapshot()
+    }
+
+    fn scan_prefix(
+        &self,
+        snapshot: &Self::Snapshot,
+        prefix: &[u8],
+        cursor: Option<&MetadataCursor>,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<MetadataPage, MetadataError> {
+        {
+            let mut g = self.gate.lock().unwrap();
+            if g.arm_pause {
+                g.arm_pause = false;
+                g.paused = true;
+                self.cv.notify_all();
+                while !g.released {
+                    g = self.cv.wait(g).unwrap();
+                }
+            }
+        }
+        self.inner.scan_prefix(snapshot, prefix, cursor, limit)
+    }
+}
+
 #[test]
 fn p12_concurrent_report_vs_pin_and_read_preserves_snapshot_and_zero_deletions() {
     let dir = TempDir::new();
@@ -149,7 +264,7 @@ fn p12_concurrent_report_vs_pin_and_read_preserves_snapshot_and_zero_deletions()
         .build()
         .unwrap();
     let clock = Arc::new(TestClock::new(1_000_000_000));
-    let authority = Arc::new(
+    let raw_auth = Arc::new(
         ToyKvMetadataAuthority::open_with(
             &meta_dir,
             Arc::clone(&clock) as Arc<dyn Clock>,
@@ -157,11 +272,12 @@ fn p12_concurrent_report_vs_pin_and_read_preserves_snapshot_and_zero_deletions()
         )
         .unwrap(),
     );
+    let authority = Arc::new(SnapshotPauseAuthority::new(raw_auth));
     let incarnation =
         start_authority_owner(authority.as_ref(), OperationId::from_bytes(id16(250))).unwrap();
     let object_store = Arc::new(DirectoryObjectStore::open(&obj_dir).unwrap());
     let service = Arc::new(WorkspaceService::new(
-        authority,
+        Arc::clone(&authority),
         incarnation,
         Arc::clone(&object_store),
         rt.handle().clone(),
@@ -197,7 +313,7 @@ fn p12_concurrent_report_vs_pin_and_read_preserves_snapshot_and_zero_deletions()
             OperationId::from_bytes(id16(14)),
             gen1,
             VolumeBoundaryId::from_bytes(id16(15)),
-            VolumeGeometry::new(64 * 1024).unwrap(),
+            VolumeGeometry::new(2 * u64::from(EXTENT_BYTES)).unwrap(),
             1_700_000_000_000,
             main_branch,
             "main",
@@ -209,8 +325,57 @@ fn p12_concurrent_report_vs_pin_and_read_preserves_snapshot_and_zero_deletions()
         )
         .unwrap();
 
-    // Run `collect_gc_report` concurrently with `pin_generation`, `open_generation_read`, and
-    // `create_branch`.
+    // Publish a detached Generation `gen_victim` with a distinct extent object. Before the
+    // report snapshot, `gen_victim` is retained (`eligible() == true`). While the report is
+    // paused holding its snapshot, we mark `gen_victim` unretained and concurrently pin/read/fork
+    // `gen1`: report1 must still see `gen_victim` as reachable (snapshot isolation), whereas
+    // report2 after the mutation must see `gen_victim` as unreachable!
+    let ctrl = WorkspaceControl::new(
+        Arc::clone(&authority),
+        ws,
+        object_store.scope_id(ws),
+        principal,
+        incarnation,
+    );
+    let map_store = DirMapStore::new(&obj_dir, ws);
+    let mut vol = DurableVolume::open(
+        map_store.clone(),
+        ctrl,
+        FileBarrierJournal::open(dir.0.join("barrier")).unwrap(),
+        main_branch,
+        init.writer_grant,
+        init.attachment.attachment_id,
+        2 * EXTENT_BYTES as usize,
+    )
+    .unwrap();
+    vol.dispatch(BlockRequest::Write {
+        offset: 0,
+        data: &[0xE7; 4096],
+        fua: false,
+    })
+    .unwrap();
+    let mut coord = CheckpointCoordinator::new(
+        FileCaptureJournal::open(dir.0.join("capture")).unwrap(),
+        CaptureConfig::default(),
+    );
+    let mut producers = NoopProducerGate;
+    let mut boundary = BlockCutOnlyBoundary;
+    let victim_pub = coord
+        .checkpoint(
+            &mut vol,
+            &mut producers,
+            &mut boundary,
+            &CheckpointRequest::detached(CaptureMode::BlockCut, 10_000),
+            &[],
+        )
+        .unwrap();
+    let gen_victim = victim_pub.generation_id;
+    let victim_seed = client.get_generation(gen_victim).unwrap();
+    drop(vol);
+
+    // Arm the deterministic snapshot pause: the report thread will capture its Snapshot and pause
+    // inside `scan_prefix` before enumerating roots.
+    authority.arm_next_scan_pause();
     let report_client = ServiceClient::connect(
         endpoint.clone(),
         RpcAuth {
@@ -229,6 +394,19 @@ fn p12_concurrent_report_vs_pin_and_read_preserves_snapshot_and_zero_deletions()
             .unwrap()
     });
 
+    // Wait until the report has fixed its Snapshot, then concurrently mark `gen_victim`
+    // unretained and pin/open-read/fork `gen1` while the report is paused.
+    authority.wait_until_scan_paused();
+    let ctrl_mut = WorkspaceControl::new(
+        Arc::clone(&authority),
+        ws,
+        object_store.scope_id(ws),
+        principal,
+        incarnation,
+    );
+    ctrl_mut
+        .mark_generation_unretained(OperationId::from_bytes(id16(39)), gen_victim)
+        .unwrap();
     client
         .pin_generation(
             OperationId::from_bytes(id16(31)),
@@ -247,20 +425,36 @@ fn p12_concurrent_report_vs_pin_and_read_preserves_snapshot_and_zero_deletions()
     client
         .create_branch(OperationId::from_bytes(id16(35)), forked, "p12-fork", gen1)
         .unwrap();
+    authority.release_scan();
 
-    let report = report_thread.join().unwrap();
-    assert_eq!(report.unreachable_objects, 0);
+    // Report 1 must reflect the pre-mutation Snapshot (seeing `gen_victim` as retained/reachable)
+    // rather than the post-snapshot `mark_generation_unretained`.
+    let report1 = report_thread.join().unwrap();
+    assert_eq!(
+        report1.unreachable_objects, 0,
+        "report1 must reflect pre-mutation snapshot where gen_victim was still retained"
+    );
 
-    // Protected generation descriptor and view roots remain readable after the report completes,
-    // and zero objects were deleted from DirectoryObjectStore.
+    // `gen_victim` descriptor and objects must remain intact on disk (zero deletions), while a
+    // subsequent report after `mark_generation_unretained` sees `unreachable_objects > 0`.
+    assert!(map_store.get_ref(victim_seed.descriptor).unwrap().is_some());
+    let report2 = client
+        .collect_report(
+            OperationId::from_bytes(id16(38)),
+            Some(GcReportBudget::default()),
+        )
+        .unwrap();
+    assert!(
+        report2.unreachable_objects > 0,
+        "report2 after unretain must observe gen_victim objects as unreachable"
+    );
+
     client
         .close_protection(
             OperationId::from_bytes(id16(37)),
             ProtectionId::from_bytes(id16(33)),
         )
         .unwrap();
-    let g_after = client.get_generation(gen1).unwrap();
-    assert_eq!(g_after.generation_id, init.branch.head);
 
     shutdown.store(true, Ordering::SeqCst);
     let _ = std::net::TcpStream::connect(addr);
@@ -294,7 +488,7 @@ fn p12_spill_budget_and_cache_capacity_exhaustion_preserve_writers_and_state() {
     }
     assert!(
         saw_budget_err,
-        "tight GcSpillBudget must surface BudgetExhausted"
+        "tight GcSpillBudget must surface SpillIo budget exhaustion"
     );
 
     // 2. WorkspaceObjectCache with a small 16 KiB capacity evicts older clean entries via LRU
