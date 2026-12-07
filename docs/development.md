@@ -18,8 +18,10 @@ protected-root range reads, structural extent diff, and the opt-in single-queue
 ublk adapter. P5 adds backend-neutral control records and toy-kv-backed
 integration tests for operation outcomes, grants, attachments, protections, and
 capture preparation. P6 adds a durable barrier coordinator, local recovery
-journal, and S3-backed live-root path; this implementation has not yet been
-qualified against real S3, ublk, or ext4. `DirtyVolume` remains volatile, while
+journal, and S3-backed live-root path. Raw ublk FLUSH and native FUA worker-loss
+recovery passed against Amazon S3 in P12. The production ublk path also passed
+ext4 fsync, freeze/thaw, and fresh-worker remount with the directory object
+store. `DirtyVolume` remains volatile, while
 the generic ublk adapter derives FLUSH/FUA capability from its supplied
 `BlockDevice`. P8 adds persistent native ordered logs, named artifacts, and their service/SDK
 lifecycle. P9 adds the typed, authorized, bounded `versionfsd` RPC service,

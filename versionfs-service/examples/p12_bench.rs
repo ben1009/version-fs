@@ -17,7 +17,7 @@ use std::{
 use versionfs_core::{
     control::{WorkspaceControl, start_authority_owner},
     fault::NoFailures,
-    format::{CaptureMode, EXTENT_BYTES, ObjectRef, VolumeGeometry},
+    format::{CaptureMode, EXTENT_BYTES, LOGICAL_SECTOR_BYTES, ObjectRef, VolumeGeometry},
     gc::GcReportBudget,
     identity::{
         AttachmentId, BranchId, GenerationId, ObjectId, ObjectStoreScopeId, OperationId,
@@ -33,7 +33,7 @@ use versionfs_sdk::{
         FileCaptureJournal, FilesystemBoundary, NoopProducerGate,
     },
     object_cache::{CachedMapStore, WorkspaceObjectCache},
-    volume::{BlockDevice, BlockRequest},
+    volume::{BlockDevice, BlockRequest, BlockResponse},
 };
 use versionfs_service::{
     gc_report::run_mark_only_report,
@@ -183,7 +183,16 @@ impl FilesystemBoundary for SimulatedFreezeBoundary {
     }
 }
 
-fn main() {
+fn main() -> Result<(), String> {
+    let mut args = std::env::args().skip(1);
+    let capacity_bytes = match (args.next().as_deref(), args.next()) {
+        (None, None) => 64 * 1024 * 1024,
+        (Some("1"), None) => 1 << 30,
+        (Some("100"), None) => 100 << 30,
+        (Some("1000"), None) => 1000 << 30,
+        _ => return Err("usage: p12_bench [1|100|1000] (capacity in GiB)".to_owned()),
+    };
+
     let dir = TempDir::new("local");
     let meta_dir = dir.0.join("meta");
     let obj_dir = dir.0.join("objects");
@@ -216,7 +225,6 @@ fn main() {
     );
     let main_branch = BranchId::from_bytes(id16(1002));
     let attachment_id = AttachmentId::from_bytes(id16(1003));
-    let capacity_bytes = 64 * 1024 * 1024_u64; // 64 MiB virtual volume
     let init = initialize_empty_workspace(
         &mut store,
         &ctrl,
@@ -235,22 +243,30 @@ fn main() {
     )
     .unwrap();
 
-    let mut vol = DurableVolume::open(
-        store.clone(),
-        WorkspaceControl::new(
-            Arc::clone(&authority),
-            ws,
-            store.proof_scope(),
-            principal,
-            owner,
-        ),
-        FileBarrierJournal::open(dir.0.join("barrier")).unwrap(),
-        main_branch,
-        init.writer_grant,
-        attachment_id,
-        16 * 1024 * 1024,
-    )
-    .unwrap();
+    let open_volume = || {
+        DurableVolume::open(
+            store.clone(),
+            WorkspaceControl::new(
+                Arc::clone(&authority),
+                ws,
+                store.proof_scope(),
+                principal,
+                owner,
+            ),
+            FileBarrierJournal::open(dir.0.join("barrier"))?,
+            main_branch,
+            init.writer_grant,
+            attachment_id,
+            16 * 1024 * 1024,
+        )
+        .map_err(|err| err.to_string())
+    };
+
+    let gets_before_empty_open = store.gets.load(Ordering::Relaxed);
+    let empty_open_start = Instant::now();
+    let mut vol = open_volume()?;
+    let empty_open_us = empty_open_start.elapsed().as_micros();
+    let empty_open_gets = store.gets.load(Ordering::Relaxed) - gets_before_empty_open;
 
     // 1. Raw writes: 128 x 4 KiB random writes (volatile) vs FLUSH, and 16 x 64 KiB distinct
     //    non-deduplicating sequential writes + FUA.
@@ -299,6 +315,32 @@ fn main() {
     let seq_newly_stored_bytes =
         store.newly_stored_bytes.load(Ordering::Relaxed) - seq_newly_before;
 
+    // Persist a sector at the end of the sparse volume and reopen without a read cache.
+    let tail_offset = capacity_bytes - u64::from(LOGICAL_SECTOR_BYTES);
+    let tail_data = [0xD7; LOGICAL_SECTOR_BYTES as usize];
+    vol.dispatch(BlockRequest::Write {
+        offset: tail_offset,
+        data: &tail_data,
+        fua: true,
+    })
+    .map_err(|err| err.to_string())?;
+    app_write_bytes += u64::from(LOGICAL_SECTOR_BYTES);
+    drop(vol);
+
+    let gets_before_populated_open = store.gets.load(Ordering::Relaxed);
+    let populated_open_start = Instant::now();
+    let mut vol = open_volume()?;
+    let populated_open_us = populated_open_start.elapsed().as_micros();
+    let populated_open_gets = store.gets.load(Ordering::Relaxed) - gets_before_populated_open;
+    assert_eq!(
+        vol.dispatch(BlockRequest::Read {
+            offset: tail_offset,
+            length: u64::from(LOGICAL_SECTOR_BYTES),
+        })
+        .map_err(|err| err.to_string())?,
+        BlockResponse::Read(tail_data.to_vec()),
+    );
+
     // 2. Checkpoint modes: BlockCut vs FilesystemFrozen vs FilesystemCleanUnmount (no-change /
     //    small delta).
     let mut producers = NoopProducerGate;
@@ -345,6 +387,7 @@ fn main() {
     let simulated_unmount_us = t_cu.elapsed().as_micros();
 
     // 3. History & fan-out: 25 metadata-only branch forks.
+    let gets_before_fork = store.gets.load(Ordering::Relaxed);
     let t_fork = Instant::now();
     for i in 0..25_u64 {
         ctrl.create_branch(
@@ -356,6 +399,7 @@ fn main() {
         .unwrap();
     }
     let fork_25_us = t_fork.elapsed().as_micros();
+    let fork_25_gets = store.gets.load(Ordering::Relaxed) - gets_before_fork;
 
     // 4. Cold vs warm WorkspaceObjectCache read.
     let cache =
@@ -394,8 +438,13 @@ fn main() {
     let gc_report_us = t_rep.elapsed().as_micros();
 
     println!(
-        "{{\n  \"virtual_capacity_bytes\": {},\n  \"application_write_bytes\": {},\n  \"random_4k_volatile_128_us\": {},\n  \"flush_after_random_us\": {},\n  \"flush_object_puts\": {},\n  \"flush_object_put_attempt_bytes\": {},\n  \"flush_newly_stored_bytes\": {},\n  \"flush_reused_object_count\": {},\n  \"seq_64k_x16_non_dedup_with_fua_us\": {},\n  \"seq_object_put_attempt_bytes\": {},\n  \"seq_newly_stored_bytes\": {},\n  \"checkpoint_block_cut_us\": {},\n  \"checkpoint_simulated_freeze_us\": {},\n  \"checkpoint_simulated_unmount_us\": {},\n  \"fork_25_branches_us\": {},\n  \"cold_descriptor_get_us\": {},\n  \"cold_backend_gets\": {},\n  \"warm_descriptor_get_us\": {},\n  \"warm_backend_gets\": {},\n  \"gc_report_us\": {},\n  \"gc_report_observed_objects\": {},\n  \"gc_report_marked_objects\": {}\n}}",
+        "{{\n  \"virtual_capacity_bytes\": {},\n  \"empty_open_us\": {},\n  \"empty_open_gets\": {},\n  \"populated_open_us\": {},\n  \"populated_open_gets\": {},\n  \"fork_25_gets\": {},\n  \"application_write_bytes\": {},\n  \"random_4k_volatile_128_us\": {},\n  \"flush_after_random_us\": {},\n  \"flush_object_puts\": {},\n  \"flush_object_put_attempt_bytes\": {},\n  \"flush_newly_stored_bytes\": {},\n  \"flush_reused_object_count\": {},\n  \"seq_64k_x16_non_dedup_with_fua_us\": {},\n  \"seq_object_put_attempt_bytes\": {},\n  \"seq_newly_stored_bytes\": {},\n  \"checkpoint_block_cut_us\": {},\n  \"checkpoint_simulated_freeze_us\": {},\n  \"checkpoint_simulated_unmount_us\": {},\n  \"fork_25_branches_us\": {},\n  \"cold_descriptor_get_us\": {},\n  \"cold_backend_gets\": {},\n  \"warm_descriptor_get_us\": {},\n  \"warm_backend_gets\": {},\n  \"gc_report_us\": {},\n  \"gc_report_observed_objects\": {},\n  \"gc_report_marked_objects\": {}\n}}",
         capacity_bytes,
+        empty_open_us,
+        empty_open_gets,
+        populated_open_us,
+        populated_open_gets,
+        fork_25_gets,
         app_write_bytes,
         random_4k_volatile_us,
         flush_after_random_us,
@@ -418,4 +467,5 @@ fn main() {
         report.observed_objects,
         report.marked_objects,
     );
+    Ok(())
 }

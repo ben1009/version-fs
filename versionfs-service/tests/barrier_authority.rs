@@ -180,10 +180,18 @@ impl Fixture {
         &self,
     ) -> DurableVolume<MemoryObjects, WorkspaceControl<ToyKvMetadataAuthority>, FileBarrierJournal>
     {
+        self.open_with_journal(&self.journal_path)
+    }
+
+    fn open_with_journal(
+        &self,
+        journal_path: &std::path::Path,
+    ) -> DurableVolume<MemoryObjects, WorkspaceControl<ToyKvMetadataAuthority>, FileBarrierJournal>
+    {
         DurableVolume::open(
             self.store.clone(),
             control(self.authority.clone(), self.owner),
-            FileBarrierJournal::open(&self.journal_path).unwrap(),
+            FileBarrierJournal::open(journal_path).unwrap(),
             branch(),
             self.grant,
             attachment(),
@@ -561,5 +569,183 @@ fn move_head_and_delete_branch_fence_mounted_volume_without_hot_rebasing() {
             })
             .unwrap(),
         BlockResponse::Read(vec![0xEF; 4096])
+    );
+}
+
+#[cfg(all(target_os = "linux", feature = "ublk-qualification"))]
+#[test]
+#[ignore = "writes a disposable ublk device on an exclusive, privileged Linux host"]
+fn ublk_flush_and_fua_recover_acknowledged_bytes_with_a_fresh_journal() {
+    use std::{
+        fs,
+        os::unix::fs::FileTypeExt,
+        path::Path,
+        process::Command,
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+    use versionfs_core::format::LOGICAL_SECTOR_BYTES;
+    use versionfs_sdk::{ublk::run_device, volume::BlockError};
+
+    struct RecordFua<D> {
+        inner: D,
+        completed_fua_offset: Arc<AtomicU64>,
+    }
+
+    impl<D: BlockDevice> BlockDevice for RecordFua<D> {
+        fn geometry(&self) -> VolumeGeometry {
+            self.inner.geometry()
+        }
+
+        fn supports_fua(&self) -> bool {
+            self.inner.supports_fua()
+        }
+
+        fn dispatch(&mut self, request: BlockRequest<'_>) -> Result<BlockResponse, BlockError> {
+            let fua_offset = match request {
+                BlockRequest::Write {
+                    offset, fua: true, ..
+                } => Some(offset),
+                _ => None,
+            };
+            let response = self.inner.dispatch(request)?;
+            if let Some(offset) = fua_offset {
+                self.completed_fua_offset.store(offset, Ordering::Relaxed);
+            }
+            Ok(response)
+        }
+    }
+
+    let sys_block = Path::new("/sys/block");
+    let device_names = || {
+        fs::read_dir(sys_block)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| {
+                name.to_str()
+                    .and_then(|name| name.strip_prefix("ublkb"))
+                    .is_some_and(|suffix| suffix.parse::<u32>().is_ok())
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        Path::new("/dev/ublk-control").exists(),
+        "load the ublk driver first"
+    );
+    assert!(device_names().is_empty(), "requires exclusive ublk access");
+
+    let fixture = Fixture::new();
+    let control = control(fixture.authority.clone(), fixture.owner);
+    let before = control.get_branch(branch()).unwrap();
+    let directory = &fixture._directory.0;
+    let sector_bytes = LOGICAL_SECTOR_BYTES as usize;
+    let payload = vec![0x71; sector_bytes];
+    let acknowledged = directory.join("acknowledged");
+    let earlier = directory.join("earlier");
+    let tagged = directory.join("tagged");
+    let volatile = directory.join("volatile");
+    let earlier_bytes = vec![0x92; sector_bytes];
+    let tagged_bytes = vec![0xa3; sector_bytes];
+    fs::write(&acknowledged, &payload).unwrap();
+    fs::write(&earlier, &earlier_bytes).unwrap();
+    fs::write(&tagged, &tagged_bytes).unwrap();
+    fs::write(&volatile, vec![0xb2; sector_bytes]).unwrap();
+
+    thread::scope(|scope| {
+        let (shutdown, receiver) = mpsc::channel();
+        let completed_fua_offset = Arc::new(AtomicU64::new(u64::MAX));
+        let worker = Arc::new(Mutex::new(RecordFua {
+            inner: fixture.open(),
+            completed_fua_offset: Arc::clone(&completed_fua_offset),
+        }));
+        let server =
+            scope.spawn(move || run_device("versionfs-barrier-qualification", worker, receiver));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let device = loop {
+            let names = device_names();
+            assert!(names.len() <= 1, "requires exclusive ublk access");
+            if let Some(name) = names.first() {
+                let device = Path::new("/dev").join(name);
+                if fs::symlink_metadata(&device)
+                    .is_ok_and(|metadata| metadata.file_type().is_block_device())
+                {
+                    break device;
+                }
+            }
+            assert!(!server.is_finished(), "ublk server exited during setup");
+            assert!(
+                Instant::now() < deadline,
+                "ublk block device did not appear"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+
+        let write_sector = |input: &Path, sector: u64, flags: &[&str]| {
+            let mut command = Command::new("timeout");
+            command
+                .args(["--kill-after=5s", "20s", "dd", "count=1"])
+                .args(flags)
+                .arg(format!("if={}", input.display()))
+                .arg(format!("of={}", device.display()))
+                .arg(format!("bs={sector_bytes}"))
+                .arg(format!("seek={sector}"));
+            let output = command.output().expect("run coreutils timeout and dd");
+            assert!(
+                output.status.success(),
+                "kernel write failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+
+        write_sector(&acknowledged, 0, &["oflag=direct", "conv=fdatasync"]);
+        let committed = control.get_branch(branch()).unwrap();
+        assert_ne!(committed.volume_root, before.volume_root);
+        assert_eq!(committed.head, before.head);
+        assert!(committed.revision > before.revision);
+
+        write_sector(&earlier, 1, &["oflag=direct"]);
+        let before_fua = control.get_branch(branch()).unwrap();
+        assert_eq!(before_fua.volume_root, committed.volume_root);
+        assert_eq!(before_fua.revision, committed.revision);
+
+        write_sector(&tagged, 2, &["oflag=direct,dsync"]);
+        assert_eq!(
+            completed_fua_offset.load(Ordering::Relaxed),
+            2 * u64::from(LOGICAL_SECTOR_BYTES),
+            "Linux must deliver the tagged sector as native FUA"
+        );
+        let after_fua = control.get_branch(branch()).unwrap();
+        assert_ne!(after_fua.volume_root, before_fua.volume_root);
+        assert_eq!(after_fua.head, before_fua.head);
+        assert!(after_fua.revision > before_fua.revision);
+
+        write_sector(&volatile, 3, &["oflag=direct"]);
+        let after = control.get_branch(branch()).unwrap();
+        assert_eq!(after.volume_root, after_fua.volume_root);
+        assert_eq!(after.revision, after_fua.revision);
+
+        shutdown.send(()).unwrap();
+        server
+            .join()
+            .unwrap()
+            .expect("stop and remove the ublk device");
+    });
+    assert!(device_names().is_empty(), "ublk device was not removed");
+
+    fs::remove_dir_all(&fixture.journal_path).unwrap();
+    let mut recovered = fixture.open_with_journal(&directory.join("fresh-journal"));
+    let mut expected = payload;
+    expected.extend(earlier_bytes);
+    expected.extend(tagged_bytes);
+    expected.resize(4 * sector_bytes, 0);
+    assert_eq!(
+        recovered
+            .dispatch(BlockRequest::Read {
+                offset: 0,
+                length: 4 * u64::from(LOGICAL_SECTOR_BYTES),
+            })
+            .unwrap(),
+        BlockResponse::Read(expected),
     );
 }

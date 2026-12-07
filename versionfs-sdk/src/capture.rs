@@ -488,6 +488,14 @@ pub trait FilesystemBoundary {
     /// freeze intent. Must be safe to call when recovering an uncertain freeze.
     fn thaw(&mut self) -> Result<(), String>;
 
+    /// Thaws with an attached block worker available to service filesystem I/O.
+    ///
+    /// A boundary that dispatches requests on the worker's thread can keep that
+    /// queue running during thaw. The default preserves independent I/O paths.
+    fn thaw_with_device(&mut self, _device: &mut dyn BlockDevice) -> Result<(), String> {
+        self.thaw()
+    }
+
     /// Cleanly unmounts all mounts of the reference filesystem while keeping
     /// block service alive. Lazy or forced unmounts must return an error.
     fn clean_unmount(&mut self, device: &mut dyn BlockDevice) -> Result<(), String>;
@@ -2174,7 +2182,9 @@ impl<J: CaptureJournal> CheckpointCoordinator<J> {
 
         let mut freeze_thawed = false;
         if pending.freeze_active {
-            boundary.thaw().map_err(CaptureError::ThawFailed)?;
+            boundary
+                .thaw_with_device(volume)
+                .map_err(CaptureError::ThawFailed)?;
             pending.freeze_active = false;
             freeze_thawed = true;
         }
@@ -2223,7 +2233,9 @@ impl<J: CaptureJournal> CheckpointCoordinator<J> {
         }
 
         if pending.freeze_active {
-            boundary.thaw().map_err(CaptureError::ThawFailed)?;
+            boundary
+                .thaw_with_device(volume)
+                .map_err(CaptureError::ThawFailed)?;
             pending.freeze_active = false;
         }
         // Clean-unmount leaves the reference filesystem unmounted; we only

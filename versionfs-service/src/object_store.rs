@@ -1078,21 +1078,29 @@ impl ObjectStore for RemoteObjectStore {
                                 .as_deref()
                                 .expect("set before reconciliation"),
                         )
-                        .await?
+                        .await
                     {
-                        Some(stored) => return Ok(stored),
-                        None if attempt + 1 < MAX_UPLOAD_ATTEMPTS => {
+                        Ok(Some(stored)) => return Ok(stored),
+                        Ok(None) if attempt + 1 < MAX_UPLOAD_ATTEMPTS => {
                             // The retry is byte-identical and still conditional; it cannot
                             // overwrite an object that may have committed on the first try.
                             continue;
                         }
-                        None => {
+                        Ok(None) => {
                             return Err(ObjectStoreError::OutcomeUnknown {
                                 workspace_id,
                                 object_id: object_ref.object_id,
                                 reason: previous_unknown.expect("set before reconciliation"),
                             });
                         }
+                        Err(error @ ObjectStoreError::OutcomeUnknown { .. })
+                            if attempt + 1 < MAX_UPLOAD_ATTEMPTS =>
+                        {
+                            // A scoped role may receive AccessDenied for a missing key.
+                            // The retry is still conditional and cannot overwrite.
+                            previous_unknown = Some(error.to_string());
+                        }
+                        Err(error) => return Err(error),
                     }
                 }
                 Err(BackendError::NotFound) => {
@@ -1628,6 +1636,7 @@ mod tests {
     const FAIL_PUT_BEFORE_COMMIT: u8 = 1;
     const LOSE_PUT_REPLY_AFTER_COMMIT: u8 = 2;
     const FAIL_GET: u8 = 1;
+    const FAIL_ALL_PUTS_BEFORE_COMMIT: u8 = 3;
 
     #[derive(Default)]
     struct MemoryBackend {
@@ -1666,7 +1675,10 @@ mod tests {
         async fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<(), BackendError> {
             self.put_calls.fetch_add(1, Ordering::SeqCst);
             let fault = self.next_put_fault.swap(0, Ordering::SeqCst);
-            if fault == FAIL_PUT_BEFORE_COMMIT {
+            if fault == FAIL_ALL_PUTS_BEFORE_COMMIT {
+                self.set_put_fault(fault);
+            }
+            if matches!(fault, FAIL_PUT_BEFORE_COMMIT | FAIL_ALL_PUTS_BEFORE_COMMIT) {
                 return Err(BackendError::Unknown("simulated lost request".to_owned()));
             }
             let mut objects = self
@@ -1959,11 +1971,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ambiguous_put_retries_when_reconciliation_read_is_unavailable() {
+        let backend = Arc::new(MemoryBackend::default());
+        let store = make_store(Arc::clone(&backend));
+        let bytes = encoded(ObjectType::ArtifactBlob, b"conditional retry");
+        backend.set_put_fault(FAIL_PUT_BEFORE_COMMIT);
+        backend.fail_next_get();
+
+        let result = store.put(workspace(1), &bytes).await.unwrap();
+        assert_eq!(result.disposition, PutDisposition::Created);
+        assert_eq!(backend.put_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            store.get(workspace(1), result.object_ref).await.unwrap(),
+            bytes
+        );
+    }
+
+    #[tokio::test]
     async fn unresolved_upload_reply_never_returns_success() {
         let backend = Arc::new(MemoryBackend::default());
         let store = make_store(Arc::clone(&backend));
         let bytes = encoded(ObjectType::ArtifactBlob, b"outage");
-        backend.set_put_fault(FAIL_PUT_BEFORE_COMMIT);
+        backend.set_put_fault(FAIL_ALL_PUTS_BEFORE_COMMIT);
         backend.fail_next_get();
 
         let result = store.put(workspace(1), &bytes).await;
