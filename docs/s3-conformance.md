@@ -55,13 +55,12 @@ delete objects even if another code path is added later.
 ## Amazon S3 conformance evidence
 
 On 2026-12-05 the locked conformance test passed from a Compute Engine VM in
-`us-central1-a` against `versionfs-test-p12-20261205-7f29a3` in
-`ap-southeast-2`, under `versionfs-conformance/gcp-20261205/`. The test
+`us-central1-a` against a dedicated test bucket in `ap-southeast-2`. The test
 completed in 1.88 seconds with one pass and zero failures. It verified two
 conditional creates, duplicate reuse, a verified GET, and a two-page inventory.
 
-An independent S3 listing confirmed two objects (41 and 43 encoded bytes)
-under workspace `000000000000000018ee52c7cc10ae39`. The bucket had all four
+An independent S3 listing confirmed two objects (41 and 43 encoded bytes).
+The bucket had all four
 public-access blocks enabled, SSE-S3 encryption, a TLS-only bucket policy, and
 no lifecycle configuration. The runner used a 15-minute role session limited to
 GET, PUT, and prefix-scoped listing. The temporary role was removed after the

@@ -177,10 +177,9 @@ verified all three acknowledged sectors, the zeroed unflushed sector, the
 original Generation head, and exactly two durable live-root advances.
 Toy-kv WAL stayed on the VM's Persistent Disk.
 
-Bucket `versionfs-test-p12-20261205-7f29a3` retains 13 test objects totaling
-131,860 encoded bytes under `versionfs-conformance/gcp-ublk-crash-20261205/`.
-The run used workspace `c382ab4dbf6a92374e80f7b58a7dd1b0`. The seven ordinary
-fault campaigns and the privileged directory-store variant also passed.
+The campaign left 13 test objects totaling 131,860 encoded bytes.
+The seven ordinary fault campaigns and the privileged directory-store variant
+also passed.
 The transport-outage campaign below covers a separate failure boundary.
 The combined preflush/FUA case is recorded below.
 
@@ -208,11 +207,8 @@ with toy-kv WAL and does not interrupt Amazon S3 itself.
 The campaign passed from Compute Engine in `us-central1-a` against Amazon S3
 in `ap-southeast-2`. FLUSH returned its transport error in 2.563 seconds,
 and the full test took 12.18 seconds. All seven ordinary fault campaigns
-passed on the same VM. Bucket `versionfs-test-p12-20261205-7f29a3` retains
-ten objects totaling 66,156 encoded bytes under
-`versionfs-conformance/gcp-transport-outage-20261205/`.
-The workspace was `4138cece7df5ccb542e4be292a714a0d` and the recovered
-barrier operation ID was `1faea9c6b66ec17d0000000000000000`.
+passed on the same VM. The campaign left ten objects totaling 66,156 encoded
+bytes.
 
 ## Kernel ublk FLUSH During an Amazon S3 Transport Outage
 
@@ -235,12 +231,9 @@ acknowledged data through a fresh SDK worker.
 
 The kernel campaign passed on Compute Engine in `us-central1-a` with Linux
 7.0.0-1018-gcp and Amazon S3 in `ap-southeast-2`. The failed `fdatasync`
-returned in 16.740 seconds. The full test took 31.48 seconds. The workspace
-was `4acc0f8b81206c998d2d3869f1703466` and the recovered barrier was
-`ed36a4f9bca2541d0000000000000000`. The SDK regression and all seven ordinary
-fault campaigns passed on the same VM. The two outage cases left 20 objects
-totaling 132,312 encoded bytes under
-`versionfs-conformance/gcp-kernel-outage-20261205/`.
+returned in 16.740 seconds. The full test took 31.48 seconds. The SDK
+regression and all seven ordinary fault campaigns passed on the same VM.
+The two outage cases left 20 objects totaling 132,312 encoded bytes.
 
 ## Durable ext4 on ublk
 
