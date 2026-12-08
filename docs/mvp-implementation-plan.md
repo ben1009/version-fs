@@ -272,23 +272,35 @@ publication, or device fencing integration, which remain in P6/P7/P9.
 
 ### P6. Durable barriers and live volume recovery
 
-The SDK and service implement the durable barrier path. Local recovery and fault
-evidence is indexed under P11. The checklist below remains open for
-end-to-end qualification through Linux ublk/ext4 and real S3.
+The SDK and service implement the durable barrier path. Qualification combines
+deterministic authority and SDK fault injection with privileged Linux runs.
+The real-S3 worker-loss and transport-outage campaigns exercise the production
+object-store adapter. The combined ext4 preflush/FUA ordering trace uses a
+directory object store on Persistent Disk.
 
-- [ ] Create the zero-volume workspace/initial Generation after its immutable graph
-  is durable, then attach under an exact grant and protected base.
-- [ ] Record internal barrier ID/boundary/sealed dirty state outside the volume.
-  Upload extents/map paths under protected preparation, then atomically CAS the
-  live root/revision, receipt, and preparation outcome.
-- [ ] Acknowledge FLUSH/FUA only after S3 and authority durability. Honor preflush
-  dependency ordering and native FUA or the qualified kernel emulation path.
-  Persist the prefix through and including the tagged payload before FUA completion;
-  combined preflush/data/FUA persists earlier writes before payload execution.
-- [ ] Block later writes through the initial persistence cut; reconcile unknown
-  replies with the same ID and preserve dirty bytes/protection. Renew long barriers.
-- [ ] Restore the current live root on a new attachment after worker loss, including
-  acknowledged barriers beyond the last Generation. Stop fenced/failed old devices.
+- [x] Qualify zero-volume initialization and attachment. The barrier-authority
+  suite rejects mismatched object namespaces at create and open, and the P11
+  campaigns exercise lost replies and exact-grant replay
+  ([evidence](p11-fault-campaigns.md)).
+- [x] Verify protected preparation and atomic publication of the live root,
+  revision, receipt, and preparation outcome. See
+  `prepared_live_root_commit_is_atomic_replayable_and_keeps_attachment_base_protected`
+  in `versionfs-service/tests/control_authority.rs`.
+- [x] Verify acknowledged FLUSH and native FUA through ublk with real Amazon S3.
+  Verify both persistence boundaries of a combined ext4 preflush/FUA write
+  using the privileged ordering trace on Persistent Disk
+  ([S3 recovery](p12-benchmarks.md#privileged-ublk-worker-loss-on-amazon-s3),
+  [ordering trace](p12-benchmarks.md#combined-ext4-preflush-and-fua-on-ublk)).
+- [x] Verify same-ID replay, blocked overtaking writes, preserved preparations,
+  and slow-operation renewal under deterministic faults. The privileged S3
+  transport test verifies that the original prepared barrier can commit once
+  after transport resumes
+  ([P11 evidence](p11-fault-campaigns.md),
+  [kernel outage](p12-benchmarks.md#kernel-ublk-flush-during-an-amazon-s3-transport-outage)).
+- [x] Verify fresh-worker recovery beyond the last Generation after SIGKILL
+  with real S3. The barrier-authority suite verifies that mounted workers are
+  fenced on head move, branch deletion, and terminal writer expiry
+  ([S3 recovery](p12-benchmarks.md#privileged-ublk-worker-loss-on-amazon-s3)).
 
 **Exit evidence:** worker destruction loses only permitted volatile writes;
 acknowledged FLUSH/FUA data, including the tagged payload itself, returns from an
@@ -311,8 +323,8 @@ their mutation protocols and connects them to this same coordinator.
 - [x] Add RFC-002's provenance-capable v2 descriptor and bounded context format,
   typed evidence edges, and golden vectors. Keep v1 bytes stable and inspect
   legacy descriptors as explicitly unattributed. The core codec, graph proof,
-  and capture-time binding implement this slice; the complete provenance release
-  gate remains pending and this does not yet qualify I16.
+  and capture-time binding implement this slice. Provenance acceptance
+  evidence is covered across P7, P9, P10, and P11.
 - [x] Bind explicit provenance at capture admission and in request fingerprints;
   protect its context root during preparation, then publish/retain its verified
   required graph with the descriptor and reconcile the original binding on lost
@@ -359,11 +371,12 @@ On first publication, the authenticated caller must match the context's
 recording principal. A retry with mismatching provenance cannot replace a
 committed binding. Identical view roots can be published in different
 Generations with distinct verified contexts.
-This qualifies the backend-neutral P7 coordinator and authority protocols against
-toy-kv, the `FilesystemBoundary` trait, and test object stores; real Linux
-`fsfreeze`, real clean-unmount, ext4 journal replay on a writable fork, ublk
-integration, real-S3 runs, and the remaining I16 gates (protected inspection,
-retention closure, and acceptance campaigns) remain pending in P9/P10/P11/P12.
+The backend-neutral P7 coordinator and authority protocols are qualified
+against toy-kv and test object stores. The privileged
+[filesystem checkpoint campaigns](p12-benchmarks.md#filesystem-checkpoints-on-amazon-s3)
+cover real freeze/thaw, clean unmount, and writable fork restore with Amazon S3.
+P9, P10, and P11 record I16 evidence for protected inspection, retention closure,
+and failure handling.
 
 ### P8. Native logs and artifacts
 
@@ -440,7 +453,8 @@ reports, disk-spill visited sets, and `ReportExpired` summary preservation.
 evidence vs `optional_links` exclusion, disk spill (`max_in_memory_visited = 2`),
 uncertain `Preparing` operations, budget exhaustion, and `ReportExpired` against
 `ToyKvMetadataAuthority` and `DirectoryObjectStore` with zero object deletions.
-Real S3 inventory/report qualification remains pending in P12 / ignored tests.
+The [Amazon S3 log/report campaigns](p12-benchmarks.md#native-logs-and-reporting-on-amazon-s3)
+exercise inventory and mark-only reporting on the real backend.
 
 ### P11. Integrated recovery and fault campaigns
 
@@ -464,8 +478,8 @@ RFC-002 Section 16.2 failure-injection gates against `ToyKvMetadataAuthority`
 WAL persistence and `DirectoryObjectStore`: API/device acknowledgements match
 persisted state, old immutable Generations never absorb journal-replay writes,
 and no failure weakens ordering, durability, retention, or authorization. Real
-Linux `ublk`/`ext4`/`fsfreeze` kernel-emulation campaigns and real-S3 outage
-runs remain in P12.
+Linux `ublk`/`ext4`/`fsfreeze` and real-S3 outage evidence is recorded in
+[P12](p12-benchmarks.md).
 
 ### P12. Benchmarks and operator handoff
 
@@ -567,9 +581,10 @@ runs remain in P12.
   GCP, including overwrite, append, and full read-only verification
   ([evidence](p12-benchmarks.md#large-content-on-amazon-s3)).
 - [ ] Run remaining real-environment scenarios from RFC-002 Section 14.3 and P11:
-  real Linux `ublk`/`ext4`/`fsfreeze` campaigns, further real-S3 fault cases,
-  the 1,000,000-file S3 workload and real-S3 large-content
-  measurements.
+  finish verification of the 1,000,000-file and 100 GiB workloads on
+  Amazon S3 ([remaining matrix](p12-benchmarks.md#remaining-real-environment-matrix-rfc-002-section-143)).
+  Use the P11 evidence index and the P12 run records for the Linux and real-S3
+  fault cases, including which cases use deterministic fault injection.
 - [x] Measure local deterministic baseline (`versionfs-service/examples/p12_bench.rs`,
   recorded in [docs/p12-benchmarks.md](p12-benchmarks.md)) with exact revisions,
   WAL/geometry settings, object counts, and bytes uploaded; real S3 and Linux
