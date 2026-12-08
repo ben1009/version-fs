@@ -756,7 +756,8 @@ Set `VERSIONFS_DIRECTORY_LOG_BATCH_SIZE=1` and allow four hours for the
 release `native_log_and_report_scale` test. This variant publishes a
 checkpoint, forks it, trims 50,000 live records, and verifies all 100,000
 retained records and the attachment. It skips the directory inventory and
-mark-only report. The single-record S3 case remains open.
+mark-only report. See the Amazon S3 results below for the single-record
+run with mark-only reporting.
 
 One run passed in 3,661.03 s on an e2-standard-8 VM in `us-central1-a`
 with Ubuntu 24.04, Linux 7.0.0-1021-gcp, a 100 GB balanced Persistent Disk,
@@ -791,8 +792,16 @@ the test prefix.
 The full tests took 62.58 s for batches of 1,000 and 528.85 s for batches
 of 100. Both inventories matched the respective directory-store samples.
 Both directory-backed batch sizes and all seven ordinary fault campaigns
-also passed on the VM used for the 1,000-record batches. The single-record
-comparison remains open. Set `VERSIONFS_S3_LOG_BATCH_SIZE=1` to select it.
+also passed on the VM used for the 1,000-record batches.
+
+#### Single-Record Appends on Amazon S3
+
+The single-record run passed from Compute Engine in 64,733.45 seconds
+(just under 18 hours). It appended 100,000 records, published a checkpoint,
+and verified all 100,000 records through the checkpoint fork after live
+trim. The checkpoint publication took 4,357.146 seconds.
+
+Set `VERSIONFS_S3_LOG_BATCH_SIZE=1` to select this case.
 Use renewable credentials for the full run. If only candidate detail
 exhausts the report budget, the test records that outcome separately from
 missing data or unresolved preparations.
@@ -913,4 +922,3 @@ with zero doctests.
 | --- | --- |
 | 1,000,000 files on real S3 + `ext4` over `ublk` | Pending |
 | 100 GiB large-content run on real S3 | Pending |
-| 100,000-record log/report scale with one record per batch on real S3 | Pending |

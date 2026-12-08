@@ -548,6 +548,10 @@ runs remain in P12.
 - [x] Repeat the 100,000-record workload in batches of 100 and 1,000 on real
   Amazon S3, including fork readback after trim and mark-only inventory
   ([evidence](p12-benchmarks.md#native-logs-and-reporting-on-amazon-s3)).
+- [x] Repeat the 100,000-record workload with one record per append on real
+  Amazon S3. Publish a checkpoint and verify all records through the fork
+  after live trim
+  ([evidence](p12-benchmarks.md#single-record-appends-on-amazon-s3)).
 - [x] Compare cold and primed checkpoint working-set reads with a cold
   full-image export on GCP Persistent Disk. Verify allocated bytes and
   zero-filled gaps in the export
