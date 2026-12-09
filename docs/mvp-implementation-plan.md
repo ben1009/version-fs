@@ -580,9 +580,10 @@ Linux `ublk`/`ext4`/`fsfreeze` and real-S3 outage evidence is recorded in
 - [x] Verify the 1 GiB dense ext4 large-content workload on real S3 from
   GCP, including overwrite, append, and full read-only verification
   ([evidence](p12-benchmarks.md#large-content-on-amazon-s3)).
-- [ ] Run remaining real-environment scenarios from RFC-002 Section 14.3 and P11:
-  finish verification of the 1,000,000-file and 100 GiB workloads on
-  Amazon S3 ([remaining matrix](p12-benchmarks.md#remaining-real-environment-matrix-rfc-002-section-143)).
+- [x] Verify the 1,000,000-file ext4 workload over ublk on Amazon S3 from
+  GCP, including verification of all 999,999 surviving files after a fresh
+  read-only mount ([evidence](p12-benchmarks.md#amazon-s3-backend)).
+- [ ] Finish read-only verification of the 100 GiB ext4 workload on Amazon S3 ([remaining matrix](p12-benchmarks.md#remaining-real-environment-matrix-rfc-002-section-143)).
   Use the P11 evidence index and the P12 run records for the Linux and real-S3
   fault cases, including which cases use deterministic fault injection.
 - [x] Measure local deterministic baseline (`versionfs-service/examples/p12_bench.rs`,

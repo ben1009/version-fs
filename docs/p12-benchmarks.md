@@ -549,6 +549,7 @@ formatting, inventory, and cleanup.
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1,000 | 177.226 | 23.420 | 0.842 | 2.274 | 465.753 | 334 | 15,475,130 |
 | 100,000 | 849.698 | 3.699 | 34.813 | 0.526 | 10,629.065 | 11,883 | 647,940,818 |
+| 1,000,000 | 26,064.823 | 8.379 | 128.261 | 1.000 | 108,872.872 | 229,723 | 13,793,793,984 |
 
 A directory-store control run on the 1,000-file VM passed in 1.75 s, along
 with all seven ordinary fault campaigns. The 100,000-file case passed in
@@ -557,8 +558,15 @@ Ubuntu 24.04, Linux 7.0.0-1021-gcp, and a 60 GB balanced Persistent Disk.
 It verified all 99,999 surviving files and the sparse file, mmap update,
 and Git state. The runner used renewable GCP workload identity scoped
 to the dedicated S3 prefix. Set `VERSIONFS_EXT4_FILE_COUNT=100000` and
-allow up to eight hours for reproduction. The million-file S3 run
-remains open.
+allow up to eight hours for reproduction.
+
+The million-file S3 rerun passed on December 10, 2026, after 135,127.14 s
+(37 h 32 min). It ran on a Compute Engine e2-standard-4 with Ubuntu 24.04,
+Linux 7.0.0-1021-gcp, and a 100 GB balanced Persistent Disk. It created and
+synced 1,000,000 files on a 16 GiB ext4 volume, then verified all 999,999
+surviving files from a fresh read-only mount. The first attempt ended when
+the VM expired during readback. The rerun started with a fresh S3 prefix
+and its final result was recorded before VM expiry.
 
 ## Privileged ublk Raw Write Sizes
 
@@ -920,5 +928,4 @@ with zero doctests.
 
 | Scenario | Status |
 | --- | --- |
-| 1,000,000 files on real S3 + `ext4` over `ublk` | Pending |
 | 100 GiB large-content run on real S3 | Pending |
