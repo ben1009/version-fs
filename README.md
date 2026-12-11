@@ -50,6 +50,25 @@ The Metadata Authority currently uses toy-kv-engine for transactions and WAL
 recovery. A future PostgreSQL adapter would implement the same authority contract.
 See the [toy-kv-engine architecture](https://github.com/ben1009/toy-kv-engine#architecture).
 
+### Planned timestamp coordination
+
+A Global Timestamp Service (GTS) can give a coordinated checkpoint a shared
+version coordinate. One checkpoint binds the process and database snapshots to
+a Version FS Generation, which covers files, Git repositories, native logs, and
+artifacts. Each participant establishes its own snapshot boundary.
+
+```mermaid
+flowchart TD
+    GTS["Global Timestamp Service"] -->|"Timestamp T"| CHECKPOINT["Coordinated checkpoint<br/>Timestamp domain, history ID, and T"]
+    CHECKPOINT --> PROCESS["Process snapshot at T"]
+    CHECKPOINT --> DB["Database snapshot at T"]
+    CHECKPOINT --> GEN["Version FS Generation bound at T"]
+    GEN --> VIEWS["Files · Git repositories · Native logs · Artifacts"]
+```
+
+This coordination is planned for after v0. See the
+[RFC-001 timestamp design](rfcs/001-version-fs.md#18-global-timestamps-across-process-memory-databases-and-version-fs).
+
 ## Design
 
 - [RFC-001: Version FS Architecture](rfcs/001-version-fs.md)
