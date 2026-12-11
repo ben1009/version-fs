@@ -28,15 +28,26 @@ the captured filesystem, including the Git repository, to the exact native log
 and artifact views and their provenance. That gives another worker a single
 version to resume or inspect.
 
-- **Fork an experiment from its full working state.** Start parallel attempts
-  from the same Generation. Each fork has its own writable volume and native
-  views, and reads shared data on demand.
-- **Keep results and evidence together.** Retain the exact volume, logs, and
-  artifacts for a candidate. Promote its Generation with a branch update, then
-  open the same evidence from a fresh worker.
-- **Recover work between checkpoints.** After worker loss, reattach the branch
-  at its latest acknowledged durable volume root. Retained Generations still
-  provide stable versions for replay, comparison, and rollback.
+### Why forks are cheap
+
+A fork records new branch metadata pointing at existing immutable roots. It
+copies zero volume blocks at creation. A fresh worker fetches the blocks it
+touches, and its writes create new objects for changed extents and the map
+paths that reference them. Unchanged extents remain shared. The storage cost
+of a fork grows with its changes, and the read cost grows with its working set.
+
+### Why this fits agent workflows
+
+An agent can checkpoint after a build or dataset preparation, then give several
+workers that same Generation to try different fixes. Each attempt starts with
+the prepared files, repository state, and exact log and artifact views. The
+workers share the base storage and persist their own changes. The winning
+Generation can be promoted with its outputs and evidence intact, and a fresh
+worker can inspect it without the original worker or its cache.
+
+For an interrupted attempt, reattachment recovers the latest acknowledged
+durable volume root. Retained Generations give the agent stable points to
+compare, fork, or roll back to.
 
 ## Architecture
 
