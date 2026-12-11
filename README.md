@@ -50,6 +50,30 @@ The Metadata Authority currently uses toy-kv-engine for transactions and WAL
 recovery. A future PostgreSQL adapter would implement the same authority contract.
 See the [toy-kv-engine architecture](https://github.com/ben1009/toy-kv-engine#architecture).
 
+### Branches and versions
+
+A Generation records immutable roots for the volume, native logs, and artifacts.
+The volume root shares unchanged extents through a copy-on-write map. Files and
+Git repositories are versioned together through that volume.
+
+- **Checkpoint** publishes a Generation from the captured roots. It writes
+  changed data and new metadata while reusing existing objects.
+- **Fork** creates a writable branch from a retained Generation by referencing
+  its roots. A fresh worker fetches blocks on demand, and subsequent writes
+  create new objects for the branch.
+- **Roll back** moves the branch head to a retained Generation. If the branch
+  has newer durable live state, the operator must explicitly discard it.
+  A mounted worker must detach and reattach to use the restored root.
+
+```text
+main:       G1 ── G2 ── G3
+                   ╲
+experiment:         └── G4
+```
+
+Both branches can share data reachable from G2. Each subsequent checkpoint
+stores its own changes.
+
 ### Planned timestamp coordination
 
 A Global Timestamp Service (GTS) can give a coordinated checkpoint a shared
