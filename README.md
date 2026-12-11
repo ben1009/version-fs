@@ -7,12 +7,15 @@
 
 Mount a Version FS workspace on Linux and use your usual editor, shell, build
 tools, and Git commands. Write run logs through the Version FS CLI or SDK.
-When you checkpoint, Version FS saves the mounted files, Git repositories,
-native logs, and named artifacts together as one immutable **Generation**.
-You can open that same version on another worker.
+A checkpoint binds the captured block-volume state, native logs, and named
+artifacts into one immutable **Generation**, which you can open on another
+worker. The CLI supports block-cut checkpoints; filesystem-consistent capture
+requires the SDK coordinator with a filesystem freeze or clean-unmount
+boundary. Flush application buffers before capture. A block cut does not
+include writes still buffered in the filesystem page cache.
 
-For example, an agent can install dependencies and prepare a dataset, then
-checkpoint the workspace. Three workers can fork that checkpoint and try
+For example, an agent can install dependencies, prepare a dataset, flush its
+application and filesystem writes, and then checkpoint the workspace. Three workers can fork that checkpoint and try
 different fixes. Each starts with the prepared files and the same log history.
 Creating those forks copies zero volume blocks. Each worker fetches the blocks
 it uses and stores its changes while sharing the original data.
@@ -38,8 +41,9 @@ of a fork grows with its changes, and the read cost grows with its working set.
 
 ### Why this fits agent workflows
 
-An agent can checkpoint after a build or dataset preparation, then give several
-workers that same Generation to try different fixes. Each attempt starts with
+An agent can flush its writes and checkpoint after a build or dataset
+preparation, then give several workers that same Generation to try different
+fixes. Each attempt starts with
 the prepared files, repository state, and exact log and artifact views. The
 workers share the base storage and persist their own changes. The winning
 Generation can be promoted with its outputs and evidence intact, and a fresh
@@ -134,8 +138,11 @@ also published a frozen ext4 checkpoint and mounted a writable fork. The CLI
 can serve a kernel device with `volume serve --ublk` when built with the
 `ublk-adapter` feature. GCP qualification verified CLI-managed ext4 remount
 and recovery after SIGKILL during a real ext4 freeze. See the
-[P12 benchmark and qualification report](docs/p12-benchmarks.md). All items in
-the [v0 implementation checklist](docs/mvp-implementation-plan.md) are complete.
+[P12 benchmark and qualification report](docs/p12-benchmarks.md). All v0
+implementation milestones and documented functional qualification scenarios
+are complete. Some historical benchmark runs lack an exact reproducible source
+revision; the report records these evidence limitations. See the
+[v0 implementation checklist](docs/mvp-implementation-plan.md).
 
 ## Operate the MVP
 
