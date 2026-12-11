@@ -427,8 +427,9 @@ records real-S3 native log and report runs.
 `versionfs volume serve` processes against `ToyKvMetadataAuthority` and
 `DirectoryObjectStore` with clean-cache lazy attach on Worker B, no hidden
 dependency on Worker A, explicit unconfirmed format rejection, and protected
-provenance inspection. The P12 harness separately covers real Linux ublk, ext4,
-freeze and thaw, and real S3. CLI device integration remains open.
+provenance inspection. The privileged CLI test also formats, mounts, detaches,
+and remounts a kernel ublk device with a fresh worker and verifies the payload
+([evidence](p12-benchmarks.md#ext4-freeze-crash-and-cli-ublk-qualification)).
 
 ### P10. Retention and mark-only reports
 
@@ -583,8 +584,8 @@ Linux `ublk`/`ext4`/`fsfreeze` and real-S3 outage evidence is recorded in
 - [x] Verify the 1,000,000-file ext4 workload over ublk on Amazon S3 from
   GCP, including verification of all 999,999 surviving files after a fresh
   read-only mount ([evidence](p12-benchmarks.md#amazon-s3-backend)).
-- [ ] Qualify abrupt failure during a real ext4 freeze over ublk and CLI
-  device integration ([open coverage](p12-benchmarks.md#open-privileged-failure-coverage)).
+- [x] Qualify abrupt failure during a real ext4 freeze over ublk and CLI
+  device integration ([evidence](p12-benchmarks.md#ext4-freeze-crash-and-cli-ublk-qualification)).
 - [x] Verify the full 100 GiB ext4 workload on Amazon S3, including the
   overwrite and appended tail
   ([evidence](p12-benchmarks.md#large-content-on-amazon-s3)).

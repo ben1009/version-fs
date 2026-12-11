@@ -4645,6 +4645,206 @@ mod kernel_worker_loss {
         );
     }
 
+    #[test]
+    #[ignore = "requires privileged Linux ublk and separate mount namespaces"]
+    fn ublk_ext4_sigkill_after_freeze_recovers_capture_intent() {
+        use versionfs_sdk::capture::RecoveredCapture;
+        use versionfs_sdk::linux_fs::{
+            LinuxFilesystemBoundary, format_ext4, mount_ext4, unmount_ext4,
+        };
+
+        struct StopAfterFreeze(PathBuf);
+
+        impl FailureInjector for StopAfterFreeze {
+            fn check(
+                &self,
+                point: FailurePoint,
+            ) -> Result<(), versionfs_core::fault::InjectedFailure> {
+                if point == FailurePoint::FilesystemFreezeAfter {
+                    fs::write(&self.0, b"").unwrap();
+                    loop {
+                        thread::park();
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        const CHILD: &str = "VERSIONFS_TEST_EXT4_FREEZE_CHILD";
+        const PAYLOAD: &[u8] = b"ext4 write flushed during freeze";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let parent = PathBuf::from(path);
+            let env = CampaignEnv::new_with_capacity(96, 64 * 1024 * 1024);
+            fs::write(
+                parent.join("workspace"),
+                env.dir.0.as_os_str().as_encoded_bytes(),
+            )
+            .unwrap();
+            let mount = env.dir.0.join("mount");
+            fs::create_dir(&mount).unwrap();
+            let mut volume = env.open_volume("source", 64 * 1024 * 1024);
+            let mut coordinator = CheckpointCoordinator::with_failures(
+                FileCaptureJournal::open(env.dir.0.join("capture")).unwrap(),
+                CaptureConfig::default(),
+                Arc::new(StopAfterFreeze(parent.join("frozen"))),
+            );
+            let (sender, receiver) = mpsc::channel();
+            with_ublk_device(
+                Arc::new(Mutex::new(QueuedBlockDevice {
+                    geometry: volume.geometry(),
+                    requests: sender,
+                })),
+                |device| {
+                    let mut boundary = MountedCheckpoint {
+                        mount: &mount,
+                        requests: &receiver,
+                        boundary_time: Duration::ZERO,
+                        thaw_time: Duration::ZERO,
+                    };
+                    boundary.drive(&mut volume, || {
+                        format_ext4(device, true).unwrap();
+                        mount_ext4(device, &mount).unwrap();
+                        fs::write(mount.join("captured"), PAYLOAD).unwrap();
+                    });
+                    let result = coordinator.checkpoint(
+                        &mut volume,
+                        &mut NoopProducerGate,
+                        &mut boundary,
+                        &CheckpointRequest::attached(
+                            CaptureMode::FilesystemFrozen,
+                            1_700_000_000_001,
+                        ),
+                        &[],
+                    );
+                    panic!("capture returned before SIGKILL: {result:?}");
+                },
+            );
+            return;
+        }
+
+        let parent = TempDir::new();
+        let mut child = WorkerProcess(
+            Command::new("unshare")
+                .args(["--mount", "--propagation", "private"])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "--ignored",
+                    "--nocapture",
+                    "kernel_worker_loss::ublk_ext4_sigkill_after_freeze_recovers_capture_intent",
+                ])
+                .env(CHILD, &parent.0)
+                .env("TMPDIR", &parent.0)
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !parent.0.join("frozen").exists() {
+            assert!(
+                child.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "child did not reach real freeze"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        child.0.kill().unwrap();
+        assert_eq!(child.0.wait().unwrap().signal(), Some(9));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ublk_disks().is_empty() {
+            assert!(Instant::now() < deadline, "stale ublk device after SIGKILL");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let directory = PathBuf::from(fs::read_to_string(parent.0.join("workspace")).unwrap());
+        let authority = reopen_authority(&directory);
+        let owner =
+            start_authority_owner(authority.as_ref(), OperationId::from_bytes(id16(240))).unwrap();
+        let workspace = WorkspaceId::from_bytes(id16(96));
+        let store = FaultyDirStore::new(
+            &directory.join("objects"),
+            workspace,
+            Arc::new(OneShotFailures::default()),
+        );
+        let control = WorkspaceControl::new(
+            authority,
+            workspace,
+            store.proof_scope(),
+            PrincipalId::from_bytes(id16(97)),
+            owner,
+        );
+        let capture_path = directory.join("capture");
+        let mut journal = FileCaptureJournal::open(&capture_path).unwrap();
+        let pending = journal
+            .load_pending()
+            .unwrap()
+            .expect("persisted freeze intent");
+        assert!(pending.freeze_active);
+        let mount = directory.join("mount");
+        let mut coordinator = CheckpointCoordinator::new(journal, CaptureConfig::default());
+        let recovered = coordinator
+            .recover_pending_capture_detached(
+                &control,
+                &mut NoopProducerGate,
+                &mut LinuxFilesystemBoundary::new(&mount),
+            )
+            .unwrap();
+        assert!(
+            matches!(recovered, RecoveredCapture::Aborted { capture_id, .. }
+            if capture_id == pending.capture_id)
+        );
+        drop(coordinator);
+        assert!(
+            FileCaptureJournal::open(capture_path)
+                .unwrap()
+                .load_pending()
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            control.get_operation(pending.capture_id).unwrap(),
+            OperationState::Aborted
+        ));
+
+        let branch_id = BranchId::from_bytes(id16(10));
+        let branch = control.get_branch(branch_id).unwrap();
+        assert_eq!(branch.head, GenerationId::from_bytes(id16(12)));
+        assert!(branch.capture.is_none());
+        let grant = control
+            .force_acquire_writer(
+                OperationId::from_bytes(id16(241)),
+                branch_id,
+                branch.revision,
+                branch.writer_epoch,
+            )
+            .unwrap();
+        let attachment = AttachmentId::from_bytes(id16(242));
+        control
+            .attach_volume(
+                OperationId::from_bytes(id16(243)),
+                branch_id,
+                branch.revision,
+                grant,
+                attachment,
+                ProtectionId::from_bytes(id16(244)),
+            )
+            .unwrap();
+        let volume = DurableVolume::open(
+            store,
+            control,
+            FileBarrierJournal::open(directory.join("replacement")).unwrap(),
+            branch_id,
+            grant,
+            attachment,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        with_ublk_device(Arc::new(Mutex::new(volume)), |device| {
+            mount_ext4(device, &mount).unwrap();
+            let bytes = fs::read(mount.join("captured"));
+            unmount_ext4(&mount).unwrap();
+            assert_eq!(bytes.unwrap(), PAYLOAD);
+        });
+    }
+
     fn crash_workspace(directory: &Path) -> WorkspaceId {
         let digest = Sha256::digest(directory.as_os_str().as_encoded_bytes());
         WorkspaceId::from_bytes(digest[..16].try_into().unwrap())

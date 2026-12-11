@@ -26,15 +26,18 @@ Version FS distinguishes four explicit durability and retention boundaries:
 ## OS Permissions and External Dependencies
 
 - **Unprivileged local/service mode**: `versionfsd` (backed by `ToyKvMetadataAuthority`
-  and `DirectoryObjectStore`), `versionfs volume serve`, and all metadata/log/artifact
+  and `DirectoryObjectStore`), socket-only `versionfs volume serve`, and all metadata/log/artifact
   CLI commands run unprivileged over TCP (`tcp://...`) or Unix sockets (`unix://...`).
 - **Linux block-device & ext4 helpers (`CAP_SYS_ADMIN` / root)**:
-  - Creating/attaching kernel `ublk` devices (`versionfs-sdk/src/ublk.rs`) requires
-    Linux `ublk` support and `CAP_SYS_ADMIN` (or root).
+  - Build the CLI with `cargo build --locked -p versionfs-cli --features ublk-adapter`,
+    load `ublk_drv`, and add `--ublk` to `versionfs volume serve` to expose a block
+    device. This mode requires Linux and `CAP_SYS_ADMIN` (or root). The worker prints
+    `UBLK /dev/ublkbN` followed by its `READY` control socket. Kernel requests and
+    socket operations share the same durable volume and writer attachment.
   - `versionfs fs format`, `mount`, `unmount`, and `LinuxFilesystemBoundary` freeze
     helpers invoke external system binaries: `mkfs.ext4`, `mount`, `umount`, and
     `fsfreeze`.
-  - `mkfs.ext4` is strictly explicit (`--confirm-destructive` /
+  - `mkfs.ext4` is strictly explicit (`--yes-format-destructive` /
     `confirm_destructive == true`) and refuses mounted devices. Formatting is never
     performed implicitly during attach, fork, rollback, or restore.
   - `mount` and `umount` never pass lazy (`-l`) or forced (`-f`) flags.

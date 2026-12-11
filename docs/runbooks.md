@@ -5,15 +5,18 @@ See [docs/cli-and-service.md](cli-and-service.md) for CLI/service flags and
 
 ## 1. Device Privilege and Lifecycle (`ublk` / `ext4`)
 
-- **Privileges**: `versionfs volume serve` requires Linux `ublk` (`/dev/ublk-control`,
-  typically `CAP_SYS_ADMIN` / root or udev-delegated permissions). `mkfs.ext4`,
+- **Privileges**. Build with the `ublk-adapter` feature and pass `--ublk` to
+  `versionfs volume serve` for a kernel device. Load `ublk_drv` and run the worker
+  with `CAP_SYS_ADMIN` or root. `mkfs.ext4`,
   `mount`, `fsfreeze`, and `umount` require filesystem mount privileges.
 - **Explicit format**: New zero-filled workspaces have no filesystem. Always run
   `mkfs.ext4` explicitly (or pass explicit confirmation to helper commands); never
   auto-format an existing branch.
-- **Server death**: On `versionfsd` or worker exit, the `ublk` device tears down;
-  dirty uncommitted volatile writes are lost, while acknowledged `FLUSH`/`FUA`
-  barriers and published Generations remain durable.
+- **Clean detach**. Unmount the filesystem with `versionfs fs unmount` before
+  running `versionfs volume detach` against the worker control socket. Detach
+  flushes the live volume, releases the writer attachment, and stops the device.
+- **Worker death**. The ublk device tears down. Dirty uncommitted writes are lost.
+  Acknowledged `FLUSH`/`FUA` barriers and published Generations remain durable.
 
 ## 2. Failed I/O, Barriers, and Freeze Recovery
 

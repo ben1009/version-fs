@@ -36,13 +36,13 @@ impl ChildGuard {
         Self(Some(child))
     }
 
-    fn wait_exit(&mut self, timeout: Duration) {
+    fn wait_exit(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
         if let Some(child) = self.0.as_mut() {
             let start = Instant::now();
             while start.elapsed() < timeout {
-                if let Ok(Some(_)) = child.try_wait() {
+                if let Ok(Some(status)) = child.try_wait() {
                     self.0 = None;
-                    return;
+                    return Some(status);
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -50,6 +50,7 @@ impl ChildGuard {
             let _ = child.wait();
             self.0 = None;
         }
+        None
     }
 }
 
@@ -409,7 +410,7 @@ fn two_worker_cli_lifecycle_with_lazy_clean_cache_and_provenance() {
             &main_branch_id,
         ],
     );
-    worker_a_guard.wait_exit(Duration::from_secs(5));
+    let _ = worker_a_guard.wait_exit(Duration::from_secs(5));
     std::fs::remove_dir_all(&worker_a_dir).unwrap();
 
     let main_after_detach = run_cli(
@@ -638,5 +639,174 @@ fn two_worker_cli_lifecycle_with_lazy_clean_cache_and_provenance() {
             &main_branch_id,
         ],
     );
-    worker_b_guard.wait_exit(Duration::from_secs(5));
+    let _ = worker_b_guard.wait_exit(Duration::from_secs(5));
+}
+
+#[cfg(all(target_os = "linux", feature = "ublk-adapter"))]
+#[test]
+#[ignore = "requires a privileged disposable Linux ublk host in a private mount namespace"]
+fn cli_ublk_ext4_lifecycle() {
+    fn start_worker(
+        endpoint: &str,
+        branch: &str,
+        dir: &Path,
+    ) -> (
+        ChildGuard,
+        BufReader<std::process::ChildStdout>,
+        PathBuf,
+        String,
+    ) {
+        use std::os::unix::fs::FileTypeExt;
+
+        std::fs::create_dir_all(dir).unwrap();
+        let socket = dir.join("control.sock");
+        let mut child = Command::new(cli_bin())
+            .args([
+                "--endpoint",
+                endpoint,
+                "--workspace-id",
+                WS,
+                "--principal-id",
+                PRINCIPAL,
+                "--auth-token",
+                "cli-test-token",
+                "volume",
+                "serve",
+                "--branch-id",
+                branch,
+                "--ublk",
+            ])
+            .arg("--cache-dir")
+            .arg(dir.join("cache"))
+            .arg("--journal-dir")
+            .arg(dir.join("journal"))
+            .arg("--capture-dir")
+            .arg(dir.join("capture"))
+            .arg("--control-socket")
+            .arg(&socket)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let child = ChildGuard::new(child);
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let device = line
+            .trim()
+            .strip_prefix("UBLK ")
+            .expect("worker device path")
+            .to_owned();
+        wait_for_socket(&socket);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !std::fs::metadata(&device).is_ok_and(|meta| meta.file_type().is_block_device()) {
+            assert!(Instant::now() < deadline, "ublk device node did not appear");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (child, output, socket, device)
+    }
+
+    const WS: &str = "11111111111111111111111111111111";
+    const PRINCIPAL: &str = "22222222222222222222222222222222";
+    let dir = TempDir::new();
+    let daemon = cli_bin().parent().unwrap().join("versionfsd");
+    let mut child = Command::new(daemon)
+        .arg("--metadata-dir")
+        .arg(dir.0.join("meta"))
+        .arg("--object-dir")
+        .arg(dir.0.join("objects"))
+        .args([
+            "--listen",
+            "tcp://127.0.0.1:0",
+            "--auth-token",
+            "cli-test-token",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("build versionfsd in the same profile before running this test");
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let _daemon = ChildGuard::new(child);
+    let endpoint = line.trim().strip_prefix("READY ").unwrap();
+    let cli = |args: &[&str]| run_cli(endpoint, WS, PRINCIPAL, args);
+    let created = cli(&["workspace", "create", "--capacity-bytes", "67108864"]);
+    let branch = created["branch"]["branch_id"].as_str().unwrap();
+
+    let mount = dir.0.join("mount");
+    std::fs::create_dir(&mount).unwrap();
+    let mount = mount.to_str().unwrap();
+    let (mut first, _first_output, socket, device) =
+        start_worker(endpoint, branch, &dir.0.join("first"));
+    cli(&[
+        "fs",
+        "format",
+        "--device",
+        &device,
+        "--yes-format-destructive",
+    ]);
+    cli(&["fs", "mount", "--device", &device, "--mount-point", mount]);
+    let path = Path::new(mount).join("payload");
+    let bytes = vec![0x5a; 128 * 1024];
+    std::fs::write(&path, &bytes).unwrap();
+    std::fs::File::open(&path).unwrap().sync_all().unwrap();
+    cli(&["fs", "unmount", "--mount-point", mount]);
+    cli(&[
+        "volume",
+        "detach",
+        "--control-socket",
+        socket.to_str().unwrap(),
+    ]);
+    assert!(
+        first
+            .wait_exit(Duration::from_secs(10))
+            .is_some_and(|status| status.success())
+    );
+    assert!(
+        !Path::new(&device).exists(),
+        "detached ublk device must be removed"
+    );
+
+    let state = cli(&["branch", "get", "--branch-id", branch]);
+    let revision = state["revision"].as_u64().unwrap().to_string();
+    let epoch = state["writer_epoch"].as_u64().unwrap().to_string();
+    cli(&[
+        "writer",
+        "acquire",
+        "--branch-id",
+        branch,
+        "--expected-revision",
+        &revision,
+        "--expected-writer-epoch",
+        &epoch,
+    ]);
+    cli(&[
+        "volume",
+        "attach",
+        "--branch-id",
+        branch,
+        "--expected-revision",
+        &revision,
+    ]);
+    let (mut second, _second_output, socket, device) =
+        start_worker(endpoint, branch, &dir.0.join("second"));
+    cli(&["fs", "mount", "--device", &device, "--mount-point", mount]);
+    let recovered = std::fs::read(path);
+    cli(&["fs", "unmount", "--mount-point", mount]);
+    cli(&[
+        "volume",
+        "detach",
+        "--control-socket",
+        socket.to_str().unwrap(),
+    ]);
+    assert!(
+        second
+            .wait_exit(Duration::from_secs(10))
+            .is_some_and(|status| status.success())
+    );
+    assert!(
+        !Path::new(&device).exists(),
+        "replacement ublk device must be removed"
+    );
+    assert_eq!(recovered.unwrap(), bytes);
 }

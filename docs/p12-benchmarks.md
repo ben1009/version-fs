@@ -310,8 +310,8 @@ while unfreezing. The coordinator now supplies the live device to the
 boundary's thaw hook for attached captures and recovery. A rerun on Linux
 7.0.0-1021-gcp passed in 1.85 seconds. All 38 capture coordinator unit tests
 and seven ordinary fault campaigns passed on the same VM. The request queue
-belongs to the qualification harness. Abrupt failure during a real freeze
-and CLI device integration remain open.
+belongs to the qualification harness. See [the SIGKILL campaign](#ext4-freeze-crash-and-cli-ublk-qualification)
+for process loss at the same filesystem boundary.
 
 ## Clean-unmount ext4 Checkpoint and Writable Fork
 
@@ -969,9 +969,42 @@ The million-file ext4 workload and the 100 GiB large-content workload
 both passed on Amazon S3. See the [file-count results](#amazon-s3-backend)
 and [large-content results](#large-content-on-amazon-s3).
 
-## Open Privileged Failure Coverage
+## ext4 Freeze Crash and CLI ublk Qualification
 
-Abrupt failure during a real ext4 freeze and CLI device integration remain
-open. The recorded privileged freeze run covers successful freeze and thaw.
-The [P11 fault campaigns](p11-fault-campaigns.md) cover coordinator failures
-with deterministic injection.
+Run these tests as root on a disposable Linux host with `ublk_drv` loaded
+and no other ublk devices. Cargo prints each test executable path.
+
+```sh
+cargo build --locked -p versionfs-cli -p versionfs-service \
+  --features versionfs-cli/ublk-adapter --bins
+cargo test --locked -p versionfs-cli --features ublk-adapter \
+  --test cli_lifecycle --no-run
+cargo test --locked -p versionfs-service --features ublk-qualification \
+  --test fault_campaigns --no-run
+
+cli_test=/absolute/path/to/cli_lifecycle-test-executable
+fault_test=/absolute/path/to/fault_campaigns-test-executable
+sudo modprobe ublk_drv
+sudo timeout --kill-after=10s 120s unshare --mount --propagation private \
+  "$cli_test" --exact --ignored --nocapture cli_ublk_ext4_lifecycle
+sudo timeout --kill-after=10s 120s unshare --mount --propagation private \
+  "$fault_test" --exact --ignored --nocapture \
+  kernel_worker_loss::ublk_ext4_sigkill_after_freeze_recovers_capture_intent
+```
+
+The CLI test starts the service and a `volume serve --ublk` worker, formats
+and mounts the exported device, writes and syncs 128 KiB, then unmounts and
+detaches. A second CLI worker uses fresh cache and journal directories and
+verifies all bytes after remount. Both workers exit successfully and their
+device nodes disappear.
+
+The crash test sends SIGKILL after `fsfreeze` succeeds and before capture
+publication. It checks kernel device removal, reopens the authority WAL and
+durable capture intent, and aborts the interrupted operation through detached
+recovery. It verifies journal cleanup, release of the capture reservation,
+and preservation of the original Generation head. A fresh worker mounts
+the recovered live volume and reads the file flushed during freeze.
+
+Both tests passed on Compute Engine with Ubuntu 24.04, Linux
+7.0.0-1021-gcp, toy-kv WAL, and the directory object store. The CLI lifecycle
+completed in 5.73 seconds and the freeze-crash campaign in 2.14 seconds.

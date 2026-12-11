@@ -219,6 +219,9 @@ enum VolumeCmd {
         dirty_bytes: usize,
         #[arg(long, default_value_t = 15_000)]
         heartbeat_ms: u64,
+        /// Expose the attached volume as a Linux ublk block device.
+        #[arg(long)]
+        ublk: bool,
     },
     Write {
         #[arg(long)]
@@ -868,6 +871,7 @@ fn run(cli: Cli) -> Result<Value, String> {
                 cache_bytes,
                 dirty_bytes,
                 heartbeat_ms,
+                ublk,
             } => {
                 let br_id = BranchId::from_bytes(decode_hex_16(&branch_id)?);
                 let br = client.get_branch(br_id).map_err(|e| e.to_string())?;
@@ -888,6 +892,7 @@ fn run(cli: Cli) -> Result<Value, String> {
                     dirty_bytes,
                     control_socket,
                     heartbeat_interval: Duration::from_millis(heartbeat_ms),
+                    ublk,
                 })?;
                 Ok(json!({ "stopped": true }))
             }

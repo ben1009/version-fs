@@ -42,9 +42,11 @@ remains volatile, while the generic ublk adapter derives FLUSH/FUA capability
 from its supplied block device. Raw ublk FLUSH and native FUA recovery after
 worker loss passed against Amazon S3. Durable ext4 fsync, freeze/thaw, and
 fresh-worker remount passed with local object storage. A privileged harness
-also published a frozen ext4 checkpoint and mounted a writable fork. Remaining
-qualifications are tracked in
-[P12](docs/mvp-implementation-plan.md#p12-benchmarks-and-operator-handoff).
+also published a frozen ext4 checkpoint and mounted a writable fork. The CLI
+can serve a kernel device with `volume serve --ublk` when built with the
+`ublk-adapter` feature. GCP qualification verified CLI-managed ext4 remount
+and recovery after SIGKILL during a real ext4 freeze. See the
+[P12 benchmark and qualification report](docs/p12-benchmarks.md).
 
 ## Development
 

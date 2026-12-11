@@ -9,6 +9,9 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+ublk-adapter = ["versionfs-sdk/ublk-adapter"]
+
 [dependencies]
 clap = { version = "=4.6.10", features = ["derive"] }
 serde = { version = "=1.0.230", features = ["derive"] }
