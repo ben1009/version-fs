@@ -3,30 +3,30 @@
 [![Test](https://github.com/ben1009/version-fs/actions/workflows/test.yml/badge.svg)](https://github.com/ben1009/version-fs/actions/workflows/test.yml)
 [![codecov](https://codecov.io/gh/ben1009/version-fs/graph/badge.svg)](https://codecov.io/gh/ben1009/version-fs)
 
-Version FS is a versioned storage substrate for block volumes, files,
-Git state, logs, and artifacts produced by agents and other automated workloads.
+**A workspace you can use like a local disk and version as one unit.**
 
-Its central abstraction is a **Generation**: an immutable, independently readable
-logical state. Generations share unchanged objects and metadata, allowing
-workspaces to checkpoint, fork, roll back, and promote state without copying a
-complete workspace.
+Mount a Version FS workspace on Linux and use your usual editor, shell, build
+tools, and Git commands. Write run logs through the Version FS CLI or SDK.
+When you checkpoint, Version FS saves the mounted files, Git repositories,
+native logs, and named artifacts together as one immutable **Generation**.
+You can open that same version on another worker.
 
-Published Generations and acknowledged durable live state live in durable
-storage. Compute nodes may additionally keep volatile mutable state and disposable
-caches. Transactional databases remain separate systems.
+For example, an agent can install dependencies and prepare a dataset, then
+checkpoint the workspace. Three workers can fork that checkpoint and try
+different fixes. Each starts with the prepared files and the same log history.
+Creating those forks copies zero volume blocks. Each worker fetches the blocks
+it uses and stores its changes while sharing the original data.
 
-The v0 MVP exposes a versioned block volume through Linux ublk, with ext4
-as the reference filesystem consumer, alongside native ordered logs and artifacts.
-Generation, branch, and checkpoint semantics apply across these views.
+The v0 MVP identifies the saved workspace by its Generation ID. The
+[planned timestamp service](#planned-timestamp-coordination) adds a shared
+timestamp for a coordinated version, so that workspace can also be opened
+alongside the corresponding database and process snapshots.
 
 ## Why Version FS
 
-Two agent runs can share the same Git commit and still have different workspaces.
-An experiment can change a local dataset, leave untracked outputs on disk, append
-to its run log, and produce a named artifact. A Version FS **Generation** binds
-the captured filesystem, including the Git repository, to the exact native log
-and artifact views and their provenance. That gives another worker a single
-version to resume or inspect.
+Two runs at the same Git commit can have different datasets, untracked outputs,
+and test logs. A Generation preserves those differences and ties the outputs
+and evidence to the workspace that produced them.
 
 ### Why forks are cheap
 
