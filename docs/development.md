@@ -86,8 +86,10 @@ the abandoned attempt ID and restarts Step 1 with a fresh operation ID and
 drain. Branch lifecycle transitions (`create_branch`, `move_head`, `promote`,
 `delete_branch`, and `force_acquire_writer`) enforce exact revision/epoch CAS,
 explicit `discard_live_state` when durable live roots differ from head, and
-attachment/writer fencing without hot-rebasing a mounted device. Real Linux
-`fsfreeze`, clean-unmount, ublk, and real-S3 qualification remain pending.
+attachment/writer fencing without hot-rebasing a mounted device. The
+[P12 results](p12-benchmarks.md#filesystem-checkpoints-on-amazon-s3) cover
+successful freeze, thaw, clean unmount, and writable fork restore on ublk
+with real S3.
 
 ## Setup and tools
 

@@ -2249,16 +2249,19 @@ fn real_s3_test_config() -> versionfs_service::object_store::S3ObjectStoreConfig
         prefix.starts_with("versionfs-conformance/"),
         "requires a conformance prefix"
     );
-    for variable in [
-        "AWS_ENDPOINT",
-        "AWS_ENDPOINT_URL",
-        "AWS_ENDPOINT_URL_S3",
-        "VERSIONFS_S3_EMULATOR_ENDPOINT",
-    ] {
-        assert!(
-            std::env::var_os(variable).is_none(),
-            "unset {variable} for real S3"
-        );
+    for (name, _) in std::env::vars_os() {
+        if let Some(name) = name.to_str() {
+            assert!(
+                !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "aws_endpoint"
+                        | "aws_endpoint_url"
+                        | "aws_endpoint_url_s3"
+                        | "versionfs_s3_emulator_endpoint"
+                ),
+                "unset {name} for real S3"
+            );
+        }
     }
     versionfs_service::object_store::S3ObjectStoreConfig::new(bucket, prefix)
 }
@@ -2711,6 +2714,40 @@ mod kernel_worker_loss {
             }
         }
 
+        fn verify_durable_file(env: &CampaignEnv, root: ObjectRef, name: &str, expected: &[u8]) {
+            use std::io::Write;
+
+            const MIB: u64 = 1 << 20;
+            let store =
+                FaultyDirStore::new(&env.obj_dir, env.ws, Arc::new(OneShotFailures::default()));
+            let encoded = store.get_ref(root).unwrap().unwrap();
+            let map = VolumeExtentMap::from_root(VolumeRoot::decode(&encoded).unwrap()).unwrap();
+            let image = env.dir.0.join(format!("{name}.ext4"));
+            let mut file = fs::File::create(&image).unwrap();
+            for offset in (0..64 * MIB).step_by(MIB as usize) {
+                file.write_all(&map.read_range(&store, offset, MIB).unwrap())
+                    .unwrap();
+            }
+            drop(file);
+            // Replay only committed journal transactions, on the disposable image.
+            checked(
+                "e2fsck",
+                &[
+                    "-y".as_ref(),
+                    "-E".as_ref(),
+                    "journal_only".as_ref(),
+                    image.as_os_str(),
+                ],
+            );
+            let read = Command::new("debugfs")
+                .args(["-R", &format!("cat /{name}")])
+                .arg(&image)
+                .output()
+                .unwrap();
+            assert!(read.status.success(), "debugfs failed for {name}");
+            assert_eq!(read.stdout, expected, "file {name} at the durable cut");
+        }
+
         // The external runner puts this test in a private mount namespace.
         let mut env = CampaignEnv::new_with_capacity(95, 64 * 1024 * 1024);
         let mount_point = env.dir.0.join("mount");
@@ -2742,6 +2779,7 @@ mod kernel_worker_loss {
                         "fsync must advance durable live state"
                     );
                     assert_eq!(after.head, initial.head);
+                    verify_durable_file(&env, after.volume_root, "synced", &fsync_payload);
                     after.revision
                 };
                 fs::write(mount_point.join("frozen"), &freeze_payload).unwrap();
@@ -2753,6 +2791,7 @@ mod kernel_worker_loss {
                     "freeze must persist the later filesystem writes"
                 );
                 assert_eq!(frozen.head, initial.head);
+                verify_durable_file(&env, frozen.volume_root, "frozen", &freeze_payload);
                 checked(
                     "fsfreeze",
                     &["--unfreeze".as_ref(), mount_point.as_os_str()],

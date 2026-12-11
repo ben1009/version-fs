@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | P0–P11 implemented; P12 release qualification complete |
+| Status | P0–P11 implemented; P12 benchmark matrix complete; privileged failure coverage remains open |
 | Created | 2026-10-23 |
 | Design baseline | [RFC-001](../rfcs/001-version-fs.md) and the block-volume revision of [RFC-002](../rfcs/002-version-fs-mvp.md) |
 | Target | Version FS v0 |
@@ -401,8 +401,8 @@ fresh capture/drain under P7's existing protocol; native artifact identity
 (`ArtifactId`) is explicit and never inferred from a path; inline (`<= 64 KiB`)
 and 4 MiB chunked artifacts round-trip through published `GenerationDescriptorV2`
 graphs. This qualifies the backend-neutral P8 native-view protocols against
-toy-kv and test object stores; CLI/service transport wiring and real-S3 runs
-remain pending in P9/P12.
+toy-kv and test object stores. P9 covers CLI and service wiring, and P12
+records real-S3 native log and report runs.
 
 ### P9. SDK, service, and CLI lifecycle
 
@@ -427,8 +427,8 @@ remain pending in P9/P12.
 `versionfs volume serve` processes against `ToyKvMetadataAuthority` and
 `DirectoryObjectStore` with clean-cache lazy attach on Worker B, no hidden
 dependency on Worker A, explicit unconfirmed format rejection, and protected
-provenance inspection. Real Linux `ublk`, real `mkfs.ext4`/`mount`/`fsfreeze`,
-and real S3 qualification remain pending in P12 / ignored tests.
+provenance inspection. The P12 harness separately covers real Linux ublk, ext4,
+freeze and thaw, and real S3. CLI device integration remains open.
 
 ### P10. Retention and mark-only reports
 
@@ -583,6 +583,8 @@ Linux `ublk`/`ext4`/`fsfreeze` and real-S3 outage evidence is recorded in
 - [x] Verify the 1,000,000-file ext4 workload over ublk on Amazon S3 from
   GCP, including verification of all 999,999 surviving files after a fresh
   read-only mount ([evidence](p12-benchmarks.md#amazon-s3-backend)).
+- [ ] Qualify abrupt failure during a real ext4 freeze over ublk and CLI
+  device integration ([open coverage](p12-benchmarks.md#open-privileged-failure-coverage)).
 - [x] Verify the full 100 GiB ext4 workload on Amazon S3, including the
   overwrite and appended tail
   ([evidence](p12-benchmarks.md#large-content-on-amazon-s3)).

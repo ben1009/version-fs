@@ -8,6 +8,20 @@ development host.
 The report also records privileged Linux and real Amazon S3 qualification
 runs, including filesystem scale, large-content readback, and fault recovery.
 
+### Revision provenance
+
+Historical entries that name `f6a976e` with qualification changes were run
+from working-tree snapshots. The benchmark record identifies the base
+commit. The exact post-patch tree is unavailable for those entries.
+The million-file S3 rerun used commit `48e0d9c0c8f2c1e149820865306731e015cb60e3`.
+The resumed 100 GiB readback used an operator-modified test harness. The
+SHA-256 of that test source is
+`18cf4f0adc8f353181019b9884d371742eb0309cd1ac734ec6fc67b049942bfb`.
+
+For command examples, set `test_binary` to the executable path printed
+after building the named target. Use an absolute path when invoking it
+through `sudo` or in a private mount namespace.
+
 ## Environment
 
 | Field | Value |
@@ -73,8 +87,7 @@ capacity benchmark changes, toy-kv WAL enabled, and 64 KiB extents.
 | 1,000 | 22 / 2 | 20 / 2 | 1,342 / 0 | Matched |
 
 Each row is a single observation. Object reads were constant across these sparse
-fixtures. The privileged ublk matrix below adds a larger populated map. The Amazon S3
-capacity comparison remains open.
+fixtures. The privileged ublk matrix below adds a larger populated map. The [Amazon S3 capacity comparison](#sparse-capacity-on-amazon-s3) also passed.
 
 ## GCP Persistent Disk Rerun
 
@@ -91,8 +104,8 @@ WAL, and the same workspace snapshot based on `f6a976e`.
 | 1,000 | 4,413 / 2 | 165 / 2 | 52,563 / 0 | Matched |
 
 These are single observations using the SDK block path and the directory
-backend on Persistent Disk. The ublk capacity matrix and real-S3 runs remain
-open.
+backend on Persistent Disk. See the separate [ublk capacity matrix](#privileged-ublk-capacity-matrix)
+and [Amazon S3 results](#sparse-capacity-on-amazon-s3).
 
 The all-feature workspace run with nextest 0.9.145 passed 273 tests with three
 skipped. The separate doc-test command completed with zero doctests.
@@ -100,8 +113,7 @@ skipped. The separate doc-test command completed with zero doctests.
 On the same VM, `scripts/ublk-ext4-smoke.sh` passed using the RAM-backed ublk
 prototype and e2fsprogs 1.47.0. It exercised mount/remount, reads and writes,
 freeze/thaw, unsupported discard, orderly teardown, and abrupt server death.
-Durable FLUSH/FUA and Generation recovery through a real ublk device remain
-release gates.
+See the subsequent privileged FLUSH/FUA and worker-loss results below.
 
 ## Privileged ublk FLUSH and FUA Qualification
 
@@ -113,6 +125,7 @@ an in-memory object-store fixture that outlives the worker.
 ```sh
 cargo test --locked -p versionfs-service --features ublk-qualification \
   --test barrier_authority --no-run
+test_binary=/absolute/path/to/executable-printed-by-cargo
 sudo timeout --kill-after=10s 90s "$test_binary" --exact --ignored --nocapture \
   ublk_flush_and_fua_recover_acknowledged_bytes_with_a_fresh_journal
 ```
@@ -141,6 +154,7 @@ by Cargo as root.
 ```sh
 cargo test --locked -p versionfs-service --features ublk-qualification \
   --test fault_campaigns --no-run
+test_binary=/absolute/path/to/executable-printed-by-cargo
 sudo timeout --kill-after=10s 100s "$test_binary" --exact --ignored --nocapture \
   kernel_worker_loss::ublk_sigkill_recovers_flushed_and_fua_sectors
 ```
@@ -184,10 +198,13 @@ The combined preflush/FUA case is recorded below.
 Build the fault-campaign test executable and run it through the loopback test
 tunnel. Set `VERSIONFS_S3_CONFORMANCE_BUCKET`,
 `VERSIONFS_S3_CONFORMANCE_PREFIX`, and `AWS_REGION`, then provide short-lived
-AWS credentials with GET and PUT scoped to that prefix.
+AWS session credentials with GET and PUT scoped to that prefix. Export
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN`, and
+unset `AWS_WEB_IDENTITY_TOKEN_FILE`. The transport gate forwards S3 traffic.
 
 ```sh
 cargo test --locked -p versionfs-service --test fault_campaigns --no-run
+test_binary=/absolute/path/to/executable-printed-by-cargo
 python3 scripts/s3-transport-gate.py "$test_binary"
 ```
 
@@ -215,7 +232,9 @@ exclusive, privileged Linux host with the ublk driver loaded.
 ```sh
 cargo test --locked -p versionfs-service --features ublk-qualification \
   --test fault_campaigns --no-run
-python3 scripts/s3-transport-gate.py --kernel "$test_binary"
+test_binary=/absolute/path/to/executable-printed-by-cargo
+sudo --preserve-env=AWS_REGION,AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY,AWS_SESSION_TOKEN,VERSIONFS_S3_CONFORMANCE_BUCKET,VERSIONFS_S3_CONFORMANCE_PREFIX \
+  python3 scripts/s3-transport-gate.py --kernel "$test_binary"
 ```
 
 The kernel case writes a sector through the ublk device and calls
@@ -240,6 +259,7 @@ Cargo in a private mount namespace on a disposable Linux host with
 ```sh
 cargo test --locked -p versionfs-service --features ublk-qualification \
   --test fault_campaigns --no-run
+test_binary=/absolute/path/to/executable-printed-by-cargo
 sudo timeout --kill-after=10s 150s unshare --mount --propagation private \
   "$test_binary" --exact --ignored --nocapture \
   kernel_worker_loss::ublk_ext4_fsync_and_freeze_survive_fresh_worker_mount
@@ -247,7 +267,10 @@ sudo timeout --kill-after=10s 150s unshare --mount --propagation private \
 
 The test formats a fresh 64 MiB ublk device as ext4. It checks that file
 `fsync` advances the durable live revision and that `fsfreeze` persists a
-second file while the device is still serving I/O. After thaw and clean
+second file while the device is still serving I/O. The current harness reads
+each immutable root through a fresh store before thaw or unmount, replays its
+committed ext4 journal on a temporary image with `e2fsck`, and checks the
+corresponding payload with `debugfs`. After thaw and clean
 unmount it discards the worker journal, attaches a fresh worker and ublk
 device, and mounts with `ro,noload` to verify both files without ext4
 journal replay. The Generation head stays fixed. The test uses toy-kv WAL
@@ -255,8 +278,11 @@ and the directory object store on Persistent Disk.
 
 The privileged test passed in 1.65 seconds on Compute Engine with Ubuntu
 24.04 and Linux 7.0.0-1021-gcp. All seven ordinary fault campaigns passed on
-the same VM. Filesystem checkpoint publication and crash recovery during
-freeze are separate qualification cases.
+the same VM. The strengthened per-cut byte checks passed in 2.36 seconds
+on Compute Engine. The tested fault-campaign source SHA-256 was
+`0cc10636d0077db680279fbcba7683626c14c787d1061bc95c1449186610a978`.
+Filesystem checkpoint publication and crash recovery during freeze are
+separate qualification cases.
 
 ## Frozen ext4 Checkpoint and Writable Fork
 
@@ -405,6 +431,7 @@ disposable Linux host with the ublk driver loaded and no other ublk devices.
 ```sh
 cargo test --locked -p versionfs-service --features ublk-qualification \
   --test fault_campaigns --no-run
+test_binary=/absolute/path/to/executable-printed-by-cargo
 sudo timeout --kill-after=10s 240s "$test_binary" --exact --ignored --nocapture \
   kernel_worker_loss::ublk_capacity_matrix_preserves_sparse_and_populated_maps
 ```
@@ -432,8 +459,8 @@ changes. All seven ordinary fault campaigns passed on the same VM.
 
 Each row is one sample. The fully populated portion was 128 MiB of allocated
 extent payload per case. This matrix used the VM's Persistent Disk for both
-toy-kv WAL and the directory object store. The capacity matrix against real
-Amazon S3 remains open.
+toy-kv WAL and the directory object store. The [capacity matrix on Amazon S3](#sparse-capacity-on-amazon-s3)
+also passed.
 
 ### Sparse Capacity on Amazon S3
 
@@ -487,6 +514,7 @@ workload in a private mount namespace.
 ```sh
 cargo test --locked --release -p versionfs-service --features ublk-qualification \
   --test fault_campaigns --no-run
+test_binary=/absolute/path/to/executable-printed-by-cargo
 sudo env VERSIONFS_EXT4_FILE_COUNT=100000 timeout --kill-after=10s 480s \
   unshare --mount --propagation private "$test_binary" --exact --ignored \
   --nocapture kernel_worker_loss::ublk_ext4_filesystem_scale
@@ -668,8 +696,8 @@ deduplicated submissions.
 The 100 GiB directory-backed case passed in 14,886.51 s on the same
 machine, zone, and software profile, with a 300 GB SSD Persistent Disk and
 a 128 GiB ublk volume. Full read-only verification took 2,458.587 s.
-All seven ordinary fault campaigns passed. Real-S3 large-content runs
-remain open.
+All seven ordinary fault campaigns passed. See the
+[Amazon S3 large-content results](#large-content-on-amazon-s3).
 
 | Operation | Elapsed (s) | Application bytes | Device write bytes | Peak observed dirty bytes | Submitted encoded bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -940,3 +968,10 @@ with zero doctests.
 The million-file ext4 workload and the 100 GiB large-content workload
 both passed on Amazon S3. See the [file-count results](#amazon-s3-backend)
 and [large-content results](#large-content-on-amazon-s3).
+
+## Open Privileged Failure Coverage
+
+Abrupt failure during a real ext4 freeze and CLI device integration remain
+open. The recorded privileged freeze run covers successful freeze and thaw.
+The [P11 fault campaigns](p11-fault-campaigns.md) cover coordinator failures
+with deterministic injection.

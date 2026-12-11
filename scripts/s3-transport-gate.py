@@ -59,6 +59,24 @@ async def run(binary, kernel):
     test_name = "s3_transport_outage_preserves_and_retries_the_pending_barrier"
     if kernel:
         test_name = f"ublk_{test_name}"
+    listing = await asyncio.create_subprocess_exec(
+        binary, "--exact", "--ignored", "--list", test_name,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        output, _ = await asyncio.wait_for(listing.communicate(), timeout=10)
+    finally:
+        if listing.returncode is None:
+            with suppress(ProcessLookupError):
+                listing.kill()
+            await listing.wait()
+    if listing.returncode != 0 or f"{test_name}: test".encode() not in output.splitlines():
+        print(f"Required test is missing from {binary}: {test_name}", file=sys.stderr)
+        return 1
+    if "AWS_WEB_IDENTITY_TOKEN_FILE" in os.environ:
+        print("The S3-only gate requires exported session credentials. Unset "
+              "AWS_WEB_IDENTITY_TOKEN_FILE before running it.", file=sys.stderr)
+        return 1
     region = os.environ["AWS_REGION"]
     bucket = os.environ["VERSIONFS_S3_CONFORMANCE_BUCKET"]
     host = f"s3.{region}.amazonaws.com"

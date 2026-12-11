@@ -2,8 +2,8 @@
 
 **Status:** Versioned descriptors, context encoding, graph verification,
 capture-time binding, catalog publication, and recording-principal verification
-are implemented in `versionfs-core`. Protected inspection and retention-report
-closure remain pending.
+are implemented. The [MVP evidence](mvp-implementation-plan.md#p10-retention-and-mark-only-reports)
+covers protected inspection and retention-report closure.
 
 This note defines the v2 Generation descriptor and its bounded provenance
 context. All referenced data, maps, log segments, and artifact payloads retain
