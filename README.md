@@ -18,7 +18,7 @@ Creating those forks copies zero volume blocks. Each worker fetches the blocks
 it uses and stores its changes while sharing the original data.
 
 The v0 MVP identifies the saved workspace by its Generation ID. The
-[planned timestamp service](#planned-timestamp-coordination) adds a shared
+[planned timestamp service](#branches-and-timestamped-versions) adds a shared
 timestamp for a coordinated version, so that workspace can also be opened
 alongside the corresponding database and process snapshots.
 
@@ -80,47 +80,31 @@ The Metadata Authority currently uses toy-kv-engine for transactions and WAL
 recovery. A future PostgreSQL adapter would implement the same authority contract.
 See the [toy-kv-engine architecture](https://github.com/ben1009/toy-kv-engine#architecture).
 
-### Branches and versions
+### Branches and timestamped versions
 
-A Generation records immutable roots for the volume, native logs, and artifacts.
-The volume root shares unchanged extents through a copy-on-write map. Files and
-Git repositories are versioned together through that volume.
-
-- **Checkpoint** publishes a Generation from the captured roots. It writes
-  changed data and new metadata while reusing existing objects.
-- **Fork** creates a writable branch from a retained Generation by referencing
-  its roots. A fresh worker fetches blocks on demand, and subsequent writes
-  create new objects for the branch.
-- **Roll back** moves the branch head to a retained Generation. If the branch
-  has newer durable live state, the operator must explicitly discard it.
-  A mounted worker must detach and reattach to use the restored root.
-
-```text
-main:       G1 ── G2 ── G3
-                   ╲
-experiment:         └── G4
-```
-
-Both branches can share data reachable from G2. Each subsequent checkpoint
-stores its own changes.
-
-### Planned timestamp coordination
-
-A Global Timestamp Service (GTS) can give a coordinated checkpoint a shared
-version coordinate. One checkpoint binds the process and database snapshots to
-a Version FS Generation, which covers files, Git repositories, native logs, and
-artifacts. Each participant establishes its own snapshot boundary.
+Two agents can fork the same retained Generation. Each fork starts with the
+same files, Git state, native logs, and artifacts. Their later writes go to
+separate branches, and unchanged data stays shared.
 
 ```mermaid
 flowchart TD
-    GTS["Global Timestamp Service"] -->|"Timestamp T"| CHECKPOINT["Coordinated checkpoint<br/>Timestamp domain, history ID, and T"]
-    CHECKPOINT --> PROCESS["Process snapshot at T"]
-    CHECKPOINT --> DB["Database snapshot at T"]
-    CHECKPOINT --> GEN["Version FS Generation bound at T"]
-    GEN --> VIEWS["Files · Git repositories · Native logs · Artifacts"]
+    BASE["Shared Generation G0<br/>Files, Git state, logs, and artifacts"]
+    BASE -->|"Fork using existing roots"| A["Agent A<br/>Writable branch A"]
+    BASE -->|"Fork using existing roots"| B["Agent B<br/>Writable branch B"]
+    A -->|"Checkpoint"| GA["Generation GA<br/>Agent A results and logs"]
+    B -->|"Checkpoint"| GB["Generation GB<br/>Agent B results and logs"]
+    GTS["Global Timestamp Service · planned"]
+    GTS -. "T1" .-> CA["Coordinated version at T1"]
+    GTS -. "T2" .-> CB["Coordinated version at T2"]
+    CA -. "Binds" .-> GA
+    CB -. "Binds" .-> GB
+    CA -.-> SA["A process and database snapshots"]
+    CB -.-> SB["B process and database snapshots"]
 ```
 
-This coordination is planned for after v0. See the
+Solid lines show v0 forking and checkpointing. Dashed lines show planned
+coordination, where one shared timestamp binds each Generation to its
+corresponding process and database snapshots. See the
 [RFC-001 timestamp design](rfcs/001-version-fs.md#18-global-timestamps-across-process-memory-databases-and-version-fs).
 
 ## Design
