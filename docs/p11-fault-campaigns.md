@@ -1,6 +1,6 @@
 # P11 Fault Campaign Evidence Matrix
 
-This index maps every [RFC-002 Section 16.2](../rfcs/002-version-fs-mvp.md#162-failure-injection-gates) failure-injection gate to the deterministic authority, SDK, service, and CLI tests that exercise it, and explicitly distinguishes verified deterministic coverage from items deferred to P12 (real Linux `ublk`/`ext4`/`fsfreeze`, real S3, and remaining race/capacity runs).
+This index maps every [RFC-002 Section 16.2](../rfcs/002-version-fs-mvp.md#162-failure-injection-gates) failure-injection gate to the deterministic authority, SDK, service, and CLI tests that exercise it, and identifies which coverage uses deterministic injection. The [P12 report](p12-benchmarks.md) contains the privileged Linux, Amazon S3, and scale results.
 
 | RFC-002 16.2 Gate | Status | Owning Campaign / Existing Test(s) | Verified Outcome & Remaining P12 Scope |
 | --- | --- | --- | --- |

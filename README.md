@@ -3,7 +3,7 @@
 [![Test](https://github.com/ben1009/version-fs/actions/workflows/test.yml/badge.svg)](https://github.com/ben1009/version-fs/actions/workflows/test.yml)
 [![codecov](https://codecov.io/gh/ben1009/version-fs/graph/badge.svg)](https://codecov.io/gh/ben1009/version-fs)
 
-Version FS is a proposed versioned storage substrate for block volumes, files,
+Version FS is a versioned storage substrate for block volumes, files,
 Git state, logs, and artifacts produced by agents and other automated workloads.
 
 Its central abstraction is a **Generation**: an immutable, independently readable
@@ -15,7 +15,7 @@ Published Generations and acknowledged durable live state live in durable
 storage. Compute nodes may additionally keep volatile mutable state and disposable
 caches. Transactional databases remain separate systems.
 
-The proposed MVP exposes a versioned block volume through Linux ublk, with ext4
+The v0 MVP exposes a versioned block volume through Linux ublk, with ext4
 as the reference filesystem consumer, alongside native ordered logs and artifacts.
 Generation, branch, and checkpoint semantics apply across these views.
 
@@ -46,7 +46,14 @@ also published a frozen ext4 checkpoint and mounted a writable fork. The CLI
 can serve a kernel device with `volume serve --ublk` when built with the
 `ublk-adapter` feature. GCP qualification verified CLI-managed ext4 remount
 and recovery after SIGKILL during a real ext4 freeze. See the
-[P12 benchmark and qualification report](docs/p12-benchmarks.md).
+[P12 benchmark and qualification report](docs/p12-benchmarks.md). All items in
+the [v0 implementation checklist](docs/mvp-implementation-plan.md) are complete.
+
+## Operate the MVP
+
+- [CLI build, permissions, and service contracts](docs/cli-and-service.md)
+- [Device, recovery, and two-worker runbooks](docs/runbooks.md)
+- [Dedicated test bucket and Amazon S3 conformance](docs/s3-conformance.md)
 
 ## Development
 

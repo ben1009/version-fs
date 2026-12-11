@@ -17,10 +17,9 @@ never append fields to v1 or rewrite its identities. V2 encoding, context object
 dual-version descriptor readers, graph verification, and golden vectors are
 specified in [`storage-format-v2.md`](storage-format-v2.md). P7 implements
 capture-time binding, descriptor matching, publication, and workspace-scoped
-recording-principal verification in core. Protected provenance inspection remains
-pending P9, and P10 owns required-evidence traversal for retention reports; all
-remaining work must pass RFC-002's I16 gates before claiming complete provenance
-support.
+recording-principal verification in core. P9 adds protected provenance inspection,
+and P10 traverses required evidence for retention reports. See the
+[MVP acceptance evidence](mvp-implementation-plan.md#6-acceptance-coverage) for I16.
 
 The v2 descriptor uses outer `VFSO` envelope version `2` with object type `11`;
 its version is not an added payload field. V1-only readers reject that envelope

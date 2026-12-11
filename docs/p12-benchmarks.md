@@ -14,6 +14,8 @@ Historical entries that name `f6a976e` with qualification changes were run
 from working-tree snapshots. The benchmark record identifies the base
 commit. The exact post-patch tree is unavailable for those entries.
 The million-file S3 rerun used commit `48e0d9c0c8f2c1e149820865306731e015cb60e3`.
+The CLI ublk and ext4 freeze-crash runs used the Rust sources from
+commit `d3ae25c3bad766809909fecadeb7d2c341eae034`.
 The resumed 100 GiB readback used an operator-modified test harness. The
 SHA-256 of that test source is
 `18cf4f0adc8f353181019b9884d371742eb0309cd1ac734ec6fc67b049942bfb`.

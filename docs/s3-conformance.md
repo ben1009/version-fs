@@ -12,7 +12,8 @@ complete bytes, then follows an inventory continuation cursor and confirms both
 objects appear exactly once. The Version FS object API has no delete or overwrite
 operation, so each test run leaves both objects behind. Use a dedicated bucket
 that can be discarded after conformance testing. Do not configure lifecycle
-expiration for production Version FS prefixes.
+expiration for production Version FS prefixes. The separate [P12 Amazon S3
+results](p12-benchmarks.md#amazon-s3-backend) record the filesystem and scale campaigns.
 
 ## Amazon S3 setup
 

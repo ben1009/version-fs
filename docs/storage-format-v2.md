@@ -2,8 +2,9 @@
 
 **Status:** Versioned descriptors, context encoding, graph verification,
 capture-time binding, catalog publication, and recording-principal verification
-are implemented. The [MVP evidence](mvp-implementation-plan.md#p10-retention-and-mark-only-reports)
-covers protected inspection and retention-report closure.
+are implemented. The MVP plan links evidence for
+[protected inspection](mvp-implementation-plan.md#p9-sdk-service-and-cli-lifecycle)
+and [retention-report closure](mvp-implementation-plan.md#p10-retention-and-mark-only-reports).
 
 This note defines the v2 Generation descriptor and its bounded provenance
 context. All referenced data, maps, log segments, and artifact payloads retain

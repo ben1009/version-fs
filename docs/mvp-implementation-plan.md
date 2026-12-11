@@ -2,14 +2,14 @@
 
 | Field | Value |
 | --- | --- |
-| Status | P0–P11 implemented; P12 benchmark matrix complete; privileged failure coverage remains open |
+| Status | P0–P12 complete. The benchmark matrix and privileged Linux qualification passed. |
 | Created | 2026-10-23 |
 | Design baseline | [RFC-001](../rfcs/001-version-fs.md) and the block-volume revision of [RFC-002](../rfcs/002-version-fs-mvp.md) |
 | Target | Version FS v0 |
 
 This plan implements the block-volume MVP from RFC-002. It supersedes the earlier
 directory-scanning plan. RFC-001 owns system semantics; RFC-002 owns mechanisms,
-durability boundaries, and release criteria. P12 owns the remaining real-S3 and
+durability boundaries, and release criteria. P12 records the real-S3 and
 privileged Linux release runs, including the end-to-end durable barrier evidence
 for P6.
 
@@ -424,7 +424,7 @@ records real-S3 native log and report runs.
 
 **Exit evidence:** `versionfs-service/tests/service_lifecycle.rs` and
 `versionfs-cli/tests/cli_lifecycle.rs` exercise separate `versionfsd` and
-`versionfs volume serve` processes against `ToyKvMetadataAuthority` and
+`versionfs-cli volume serve` processes against `ToyKvMetadataAuthority` and
 `DirectoryObjectStore` with clean-cache lazy attach on Worker B, no hidden
 dependency on Worker A, explicit unconfirmed format rejection, and protected
 provenance inspection. The privileged CLI test also formats, mounts, detaches,
