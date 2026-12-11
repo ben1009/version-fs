@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | P0–P11 implemented with local evidence; P12 release qualification in progress |
+| Status | P0–P11 implemented; P12 release qualification complete |
 | Created | 2026-10-23 |
 | Design baseline | [RFC-001](../rfcs/001-version-fs.md) and the block-volume revision of [RFC-002](../rfcs/002-version-fs-mvp.md) |
 | Target | Version FS v0 |
@@ -583,13 +583,15 @@ Linux `ublk`/`ext4`/`fsfreeze` and real-S3 outage evidence is recorded in
 - [x] Verify the 1,000,000-file ext4 workload over ublk on Amazon S3 from
   GCP, including verification of all 999,999 surviving files after a fresh
   read-only mount ([evidence](p12-benchmarks.md#amazon-s3-backend)).
-- [ ] Finish read-only verification of the 100 GiB ext4 workload on Amazon S3 ([remaining matrix](p12-benchmarks.md#remaining-real-environment-matrix-rfc-002-section-143)).
+- [x] Verify the full 100 GiB ext4 workload on Amazon S3, including the
+  overwrite and appended tail
+  ([evidence](p12-benchmarks.md#large-content-on-amazon-s3)).
   Use the P11 evidence index and the P12 run records for the Linux and real-S3
   fault cases, including which cases use deterministic fault injection.
 - [x] Measure local deterministic baseline (`versionfs-service/examples/p12_bench.rs`,
   recorded in [docs/p12-benchmarks.md](p12-benchmarks.md)) with exact revisions,
-  WAL/geometry settings, object counts, and bytes uploaded; real S3 and Linux
-  `ublk`/`ext4` distributions remain pending a privileged host + S3 bucket.
+  WAL/geometry settings, object counts, and bytes uploaded. The benchmark
+  report also records the privileged Linux and real S3 measurements.
 - [x] Publish runbooks ([docs/runbooks.md](runbooks.md)) for device
   privilege/lifecycle, failed I/O/freeze recovery, retained versus live-root
   restore, persistent metadata, old-backup offline recovery, no-delete/lifecycle

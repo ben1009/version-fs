@@ -5,12 +5,8 @@ This document records the measured local baseline produced by
 `ToyKvMetadataAuthority` WAL persistence and `DirectoryObjectStore` on the
 development host.
 
-> **Scope note:** These numbers establish a reproducible local baseline for
-> `DurableVolume`, `CheckpointCoordinator`, `WorkspaceObjectCache`,
-> `ToyKvMetadataAuthority`, and `run_mark_only_report`. Real S3 latency/throughput,
-> real-S3 capacity, filesystem scale, large-content workloads, and
-> remaining real-environment failure campaigns remain pending in a privileged
-> Linux + real-S3 environment.
+The report also records privileged Linux and real Amazon S3 qualification
+runs, including filesystem scale, large-content readback, and fault recovery.
 
 ## Environment
 
@@ -704,6 +700,21 @@ without journal replay. Full verification took 1,816.214 s.
 | Overwrite 4 KiB and fsync | 0.971 | 4,096 | 16,384 | 131,072 | 299,342 |
 | Append 4 KiB and fsync | 0.909 | 4,096 | 28,672 | 131,072 | 251,492 |
 
+The 100 GiB case passed on December 11, 2026, at 01:26 UTC. It used a
+128 GiB ext4 volume over ublk, Amazon S3 in Sydney, and toy-kv WAL on a
+Compute Engine balanced Persistent Disk. The run wrote and synced the full
+file, synced a 4 KiB overwrite and a 4 KiB append, and verified the first
+45 GiB after a fresh read-only remount.
+
+An unattended OS upgrade restarted the benchmark service during readback.
+The recovery harness reopened the original live root using a copy of the
+saved metadata WAL and mounted it read-only without journal replay.
+It verified the expected file size, sought to the logged 45 GiB checkpoint,
+and checked the remaining 55 GiB and the appended tail byte for byte.
+The resumed readback took 127,027.035 s and exited with one passing test.
+The two readback segments together cover the full 100 GiB. The resumed
+timing covers only the second segment.
+
 ## Generation History and Branch Fan-out
 
 Run the release `fault_campaigns` executable with
@@ -924,8 +935,8 @@ and 28 opt-in cases were skipped. The separate
 `cargo test --locked --workspace --all-features --doc` command passed
 with zero doctests.
 
-## Remaining Real-Environment Matrix (RFC-002 Section 14.3)
+## Real-Environment Benchmark Completion (RFC-002 Section 14.3)
 
-| Scenario | Status |
-| --- | --- |
-| 100 GiB large-content run on real S3 | Pending |
+The million-file ext4 workload and the 100 GiB large-content workload
+both passed on Amazon S3. See the [file-count results](#amazon-s3-backend)
+and [large-content results](#large-content-on-amazon-s3).

@@ -66,8 +66,8 @@ no lifecycle configuration. The runner used a 15-minute role session limited to
 GET, PUT, and prefix-scoped listing. The temporary role was removed after the
 test. The bucket retains the two test objects.
 
-This run covered the object-store API. Real-S3 outage, durable ublk, and
-release benchmark campaigns remain open.
+This run covered the object-store API. The [P12 benchmark report](p12-benchmarks.md)
+records real-S3 outage recovery, durable ublk, and release-scale results.
 
 ## Local RustFS setup
 
