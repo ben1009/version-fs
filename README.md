@@ -19,6 +19,25 @@ The v0 MVP exposes a versioned block volume through Linux ublk, with ext4
 as the reference filesystem consumer, alongside native ordered logs and artifacts.
 Generation, branch, and checkpoint semantics apply across these views.
 
+## Why Version FS
+
+Two agent runs can share the same Git commit and still have different workspaces.
+An experiment can change a local dataset, leave untracked outputs on disk, append
+to its run log, and produce a named artifact. A Version FS **Generation** binds
+the captured filesystem, including the Git repository, to the exact native log
+and artifact views and their provenance. That gives another worker a single
+version to resume or inspect.
+
+- **Fork an experiment from its full working state.** Start parallel attempts
+  from the same Generation. Each fork has its own writable volume and native
+  views, and reads shared data on demand.
+- **Keep results and evidence together.** Retain the exact volume, logs, and
+  artifacts for a candidate. Promote its Generation with a branch update, then
+  open the same evidence from a fresh worker.
+- **Recover work between checkpoints.** After worker loss, reattach the branch
+  at its latest acknowledged durable volume root. Retained Generations still
+  provide stable versions for replay, comparison, and rollback.
+
 ## Architecture
 
 ```mermaid
