@@ -23,15 +23,19 @@ Generation, branch, and checkpoint semantics apply across these views.
 
 ```mermaid
 flowchart TD
-    FS["Files and Git on ext4"] --> UBLK["Linux ublk"]
+    FILES["Files"] --> EXT4["ext4"]
+    GIT["Git repositories"] --> EXT4
+    EXT4 --> UBLK["Linux ublk"]
     UBLK --> WORKER["Volume worker<br/>Dirty blocks, cache, and recovery journals"]
     CLI["versionfs-cli"] -->|"Local control socket"| WORKER
     CLI --> CLIENT["SDK service client"]
+    LOGS["Native ordered logs"] -->|"Append and read"| CLIENT
     WORKER --> CLIENT
     CLIENT -->|"Authenticated RPC"| SERVICE["versionfsd"]
     SERVICE --> AUTH["Metadata Authority<br/>Branches, live roots, Generations, and writer leases"]
     SERVICE --> OBJECTS["Immutable object store<br/>Extents, maps, log segments, and artifacts"]
-    AUTH --> WAL["toy-kv-engine with WAL"]
+    AUTH --> KV["toy-kv-engine with WAL"]
+    AUTH -.-> PG["PostgreSQL · future"]
     OBJECTS --> BACKENDS["Amazon S3, Google Cloud Storage, or local directory"]
 ```
 
@@ -42,7 +46,8 @@ native log and artifact roots, and provenance. A fresh worker can attach the
 durable live root or fork a retained Generation and fetch blocks on demand.
 
 `versionfs-core` defines the shared formats, persistent maps, and protocols.
-The Metadata Authority uses toy-kv-engine for transactions and WAL recovery.
+The Metadata Authority currently uses toy-kv-engine for transactions and WAL
+recovery. A future PostgreSQL adapter would implement the same authority contract.
 See the [toy-kv-engine architecture](https://github.com/ben1009/toy-kv-engine#architecture).
 
 ## Design
