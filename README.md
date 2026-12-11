@@ -19,6 +19,32 @@ The v0 MVP exposes a versioned block volume through Linux ublk, with ext4
 as the reference filesystem consumer, alongside native ordered logs and artifacts.
 Generation, branch, and checkpoint semantics apply across these views.
 
+## Architecture
+
+```mermaid
+flowchart TD
+    FS["Files and Git on ext4"] --> UBLK["Linux ublk"]
+    UBLK --> WORKER["Volume worker<br/>Dirty blocks, cache, and recovery journals"]
+    CLI["versionfs-cli"] -->|"Local control socket"| WORKER
+    CLI --> CLIENT["SDK service client"]
+    WORKER --> CLIENT
+    CLIENT -->|"Authenticated RPC"| SERVICE["versionfsd"]
+    SERVICE --> AUTH["Metadata Authority<br/>Branches, live roots, Generations, and writer leases"]
+    SERVICE --> OBJECTS["Immutable object store<br/>Extents, maps, log segments, and artifacts"]
+    AUTH --> WAL["toy-kv-engine with WAL"]
+    OBJECTS --> BACKENDS["Amazon S3, Google Cloud Storage, or local directory"]
+```
+
+The volume worker serves filesystem I/O and buffers ordinary writes locally.
+A successful FLUSH or FUA stores the changed extents and commits the branch's
+live volume root. A checkpoint publishes a Generation that binds the volume,
+native log and artifact roots, and provenance. A fresh worker can attach the
+durable live root or fork a retained Generation and fetch blocks on demand.
+
+`versionfs-core` defines the shared formats, persistent maps, and protocols.
+The Metadata Authority uses toy-kv-engine for transactions and WAL recovery.
+See the [toy-kv-engine architecture](https://github.com/ben1009/toy-kv-engine#architecture).
+
 ## Design
 
 - [RFC-001: Version FS Architecture](rfcs/001-version-fs.md)
