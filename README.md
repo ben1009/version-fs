@@ -3,55 +3,108 @@
 [![Test](https://github.com/ben1009/version-fs/actions/workflows/test.yml/badge.svg)](https://github.com/ben1009/version-fs/actions/workflows/test.yml)
 [![codecov](https://codecov.io/gh/ben1009/version-fs/graph/badge.svg)](https://codecov.io/gh/ben1009/version-fs)
 
-**A workspace you can use like a local disk and version as one unit.**
+**Branch your entire agent workspace, not just its source code.**
 
-Mount a Version FS workspace on Linux and use your usual editor, shell, build
-tools, and Git commands. Write run logs through the Version FS CLI or SDK.
-A checkpoint binds the captured block-volume state, native logs, and named
-artifacts into one immutable **Generation**, which you can open on another
-worker. The CLI supports block-cut checkpoints; filesystem-consistent capture
-requires the SDK coordinator with a filesystem freeze or clean-unmount
-boundary. Flush application buffers before capture. A block cut does not
-include writes still buffered in the filesystem page cache.
+Version FS is a versioned storage substrate for agents and automated workloads.
+Mount a workspace as a Linux block device and use ordinary filesystems, editors,
+shells, build tools, and Git. Checkpoint the workspace, fork independent writable
+branches, and resume on a fresh worker without rebuilding the prepared environment
+or copying the entire disk.
 
-For example, an agent can install dependencies, prepare a dataset, flush its
-application and filesystem writes, and then checkpoint the workspace. Three workers can fork that checkpoint and try
-different fixes. Each starts with the prepared files and the same log history.
-Creating those forks copies zero volume blocks. Each worker fetches the blocks
-it uses and stores its changes while sharing the original data.
-
-The v0 MVP identifies the saved workspace by its Generation ID. The
-[planned timestamp service](#branches-and-timestamped-versions) adds a shared
-timestamp for a coordinated version, so that workspace can also be opened
-alongside the corresponding database and process snapshots.
+A **Generation** binds the captured block-volume state, native ordered logs,
+named artifacts, and provenance into one immutable version. The compute worker
+is disposable; acknowledged durable state survives independently of it.
 
 ## Why Version FS
 
-Two runs at the same Git commit can have different datasets, untracked outputs,
-and test logs. A Generation preserves those differences and ties the outputs
-and evidence to the workspace that produced them.
+Agents do more than edit source code. They install dependencies, prepare
+datasets, build software, generate artifacts, and accumulate execution logs.
+Two attempts at the same Git commit can therefore have very different workspace
+states. Rebuilding that state for every attempt wastes time and compute.
 
-### Why forks are cheap
+Version FS makes the prepared workspace itself a reusable, branchable unit
+of storage, with the evidence produced by each attempt attached to its version.
 
-A fork records new branch metadata pointing at existing immutable roots. It
-copies zero volume blocks at creation. A fresh worker fetches the blocks it
-touches, and its writes create new objects for changed extents and the map
-paths that reference them. Unchanged extents remain shared. The storage cost
-of a fork grows with its changes, and the read cost grows with its working set.
+| Approach | What it does well | What Version FS adds for agent workloads |
+| --- | --- | --- |
+| Git | Source history, diffs, and merges | Captures the block-volume state, including installed dependencies, untracked files, and datasets, alongside logs and artifacts. Git still runs normally inside the volume. |
+| Volume and filesystem snapshots | Point-in-time disk or filesystem state; some already support cheap clones | A common Generation binds the volume to native logs, artifacts, and provenance, with branch and promotion semantics across those views. |
+| Sandbox or VM snapshots | Restore an execution environment; some also preserve process memory | A separate storage lifecycle: attach the retained state to a fresh Linux worker, without requiring the original sandbox or its runtime snapshot format. |
+| Object storage | Durable, scalable object persistence | A mountable, writable block device, ordered logs, versioned indexes, and atomic publication of workspace state. |
 
-### Why this fits agent workflows
+These approaches are complementary. Version FS does not replace Git's
+source-level merge semantics or a runtime's process-memory snapshot facility.
 
-An agent can flush its writes and checkpoint after a build or dataset
-preparation, then give several workers that same Generation to try different
-fixes. Each attempt starts with
-the prepared files, repository state, and exact log and artifact views. The
-workers share the base storage and persist their own changes. The winning
-Generation can be promoted with its outputs and evidence intact, and a fresh
-worker can inspect it without the original worker or its cache.
+### Where the advantages come from
 
-For an interrupted attempt, reattachment recovers the latest acknowledged
-durable volume root. Retained Generations give the agent stable points to
-compare, fork, or roll back to.
+- **Cheap forks without copying the disk.** A fork publishes branch metadata
+  referencing existing immutable roots. It copies zero volume blocks at creation.
+  Subsequent writes create new extents and copy only the affected paths in a
+  persistent B+ tree; unchanged objects remain shared.
+- **Fast access without restoring a full image.** Each Generation describes a
+  complete logical state. A fresh worker resolves the root and fetches only the
+  map nodes and data blocks it needs. Reads do not replay ancestor Generations.
+  Initial access depends on the working set and cache, not a mandatory
+  full-volume download.
+- **Durable state independent of compute.** Changed extents are persisted in
+  object storage before the Metadata Authority publishes the new live root.
+  Successful FLUSH/FUA operations survive worker loss when both durable backends
+  remain available. Writer leases and epochs fence stale writers. Local caches
+  are disposable; unflushed writes are not guaranteed to survive.
+- **One version for state and evidence.** A Generation binds the volume,
+  native log and artifact roots, and provenance. Fork, inspect, roll back, or
+  promote a version without manually coordinating unrelated disk snapshots,
+  log exports, and artifact copies.
+- **Ordinary Linux tools, independent storage backends.** The ublk interface
+  exposes a standard block device, with ext4 as the qualified reference
+  filesystem. Immutable content-addressed objects live in Amazon S3, Google
+  Cloud Storage, or a local directory; the Metadata Authority currently uses
+  toy-kv-engine with WAL. The storage format is not tied to a VM image or a
+  particular sandbox provider.
+
+### Example: one prepared workspace, many attempts
+
+Prepare the environment once: install dependencies, build the project, and
+load the dataset. Flush application and filesystem writes, then checkpoint
+the workspace. Fork that Generation for several agents to explore different
+solutions. Each starts from the same prepared state and log history, fetches
+its working set on demand, and persists changes independently. Promote the
+winning Generation with its outputs and evidence intact.
+
+```mermaid
+flowchart TD
+    PREP["Prepare once: dependencies, build, dataset"] --> G0["Checkpoint G0"]
+    G0 --> A["Agent A · writable fork"]
+    G0 --> B["Agent B · writable fork"]
+    G0 --> C["Agent C · writable fork"]
+    A --> GA["GA · files + logs + artifacts"]
+    B --> GB["GB · files + logs + artifacts"]
+    C --> GC["GC · files + logs + artifacts"]
+    GB --> WIN["Promote selected Generation"]
+    WIN --> NEXT["Resume on a fresh worker"]
+```
+
+The CLI currently supports block-cut checkpoints. Filesystem-consistent
+capture requires the SDK coordinator with a filesystem freeze or clean-unmount
+boundary. A block cut does not include writes still buffered in the filesystem
+page cache. Process memory and external database snapshots are outside the
+current MVP; the [planned timestamp service](#branches-and-timestamped-versions)
+will coordinate their version bindings.
+
+### Trade-offs and qualification
+
+Version FS prioritizes structural sharing, durable publication, and independently
+readable versions over minimum synchronous-write latency. The current 64 KiB
+extent format can amplify small random writes, and durable barriers include
+object-store I/O and a metadata commit. Cold reads incur remote fetch latency.
+Physical garbage collection is deferred beyond v0. A cheap fork is not a
+guarantee of a warm-cache mount or faster I/O than a local disk.
+
+The [P12 qualification report](docs/p12-benchmarks.md) records real Amazon S3
+campaigns covering one million ext4 files, a 100 GiB file, 100,000 native log
+appends, and acknowledged ublk writes recovered after worker loss. It also
+records the benchmark provenance limitations. These are functional and workload
+qualification results, not claims of comparative performance leadership.
 
 ## Architecture
 
