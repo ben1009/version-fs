@@ -8,6 +8,9 @@
 | Depends on | [RFC-001: Version FS Architecture](001-version-fs.md) |
 | Scope | First implementation, storage formats, protocols, recovery, and release criteria |
 
+The [implementation plan](../docs/mvp-implementation-plan.md) records the v0
+checklist and links the qualification evidence for this design.
+
 ## 1. Summary
 
 The MVP proves that a workspace can checkpoint, fork, roll back, and resume on

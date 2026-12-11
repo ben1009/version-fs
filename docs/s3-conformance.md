@@ -12,7 +12,8 @@ complete bytes, then follows an inventory continuation cursor and confirms both
 objects appear exactly once. The Version FS object API has no delete or overwrite
 operation, so each test run leaves both objects behind. Use a dedicated bucket
 that can be discarded after conformance testing. Do not configure lifecycle
-expiration for production Version FS prefixes.
+expiration for production Version FS prefixes. The separate [P12 Amazon S3
+results](p12-benchmarks.md#amazon-s3-backend) record the filesystem and scale campaigns.
 
 ## Amazon S3 setup
 
@@ -51,6 +52,23 @@ To verify the no-delete deployment boundary, inspect the test role policy and
 enable S3 data-event logging for the dedicated test bucket. The service-side
 object API has no delete operation, and the runtime role must not be able to
 delete objects even if another code path is added later.
+
+## Amazon S3 conformance evidence
+
+On 2026-12-05 the locked conformance test passed from a Compute Engine VM in
+`us-central1-a` against a dedicated test bucket in `ap-southeast-2`. The test
+completed in 1.88 seconds with one pass and zero failures. It verified two
+conditional creates, duplicate reuse, a verified GET, and a two-page inventory.
+
+An independent S3 listing confirmed two objects (41 and 43 encoded bytes).
+The bucket had all four
+public-access blocks enabled, SSE-S3 encryption, a TLS-only bucket policy, and
+no lifecycle configuration. The runner used a 15-minute role session limited to
+GET, PUT, and prefix-scoped listing. The temporary role was removed after the
+test. The bucket retains the two test objects.
+
+This run covered the object-store API. The [P12 benchmark report](p12-benchmarks.md)
+records real-S3 outage recovery, durable ublk, and release-scale results.
 
 ## Local RustFS setup
 

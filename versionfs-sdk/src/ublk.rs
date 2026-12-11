@@ -29,7 +29,17 @@ pub fn run_device<D: BlockDevice + Send + 'static>(
     volume: Arc<Mutex<D>>,
     shutdown: mpsc::Receiver<()>,
 ) -> Result<i32, UblkError> {
-    run_device_with_queue_initializer(name, volume, shutdown, UblkQueue::new)
+    run_device_with_ready(name, volume, shutdown, |_| {})
+}
+
+/// Serves a ublk device and reports its kernel ID once the device starts.
+pub fn run_device_with_ready<D: BlockDevice + Send + 'static>(
+    name: &str,
+    volume: Arc<Mutex<D>>,
+    shutdown: mpsc::Receiver<()>,
+    ready: impl FnOnce(u32) + Send + Sync + 'static,
+) -> Result<i32, UblkError> {
+    run_device_with_queue_initializer(name, volume, shutdown, UblkQueue::new, ready)
 }
 
 fn run_device_with_queue_initializer<D: BlockDevice + Send + 'static>(
@@ -37,6 +47,7 @@ fn run_device_with_queue_initializer<D: BlockDevice + Send + 'static>(
     volume: Arc<Mutex<D>>,
     shutdown: mpsc::Receiver<()>,
     initialize_queue: QueueInitializer,
+    ready: impl FnOnce(u32) + Send + Sync + 'static,
 ) -> Result<i32, UblkError> {
     let (capacity_bytes, supports_fua) = match volume.lock() {
         Ok(volume) => (volume.geometry().capacity_bytes, volume.supports_fua()),
@@ -80,6 +91,7 @@ fn run_device_with_queue_initializer<D: BlockDevice + Send + 'static>(
             );
         },
         move |device_control| {
+            ready(device_control.dev_info().dev_id);
             let mut failed = false;
             loop {
                 match queue_error_receiver
@@ -414,6 +426,7 @@ mod tests {
                 volume,
                 shutdown,
                 fail_queue_setup,
+                |_| {},
             ),
             Err(UblkError::OtherError(error)) if error == -libc::ENOMEM
         ));

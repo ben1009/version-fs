@@ -5,15 +5,18 @@ See [docs/cli-and-service.md](cli-and-service.md) for CLI/service flags and
 
 ## 1. Device Privilege and Lifecycle (`ublk` / `ext4`)
 
-- **Privileges**: `versionfs volume serve` requires Linux `ublk` (`/dev/ublk-control`,
-  typically `CAP_SYS_ADMIN` / root or udev-delegated permissions). `mkfs.ext4`,
+- **Privileges**. Build with the `ublk-adapter` feature and pass `--ublk` to
+  `versionfs-cli volume serve` for a kernel device. Load `ublk_drv` and run the worker
+  with `CAP_SYS_ADMIN` or root. `mkfs.ext4`,
   `mount`, `fsfreeze`, and `umount` require filesystem mount privileges.
 - **Explicit format**: New zero-filled workspaces have no filesystem. Always run
   `mkfs.ext4` explicitly (or pass explicit confirmation to helper commands); never
   auto-format an existing branch.
-- **Server death**: On `versionfsd` or worker exit, the `ublk` device tears down;
-  dirty uncommitted volatile writes are lost, while acknowledged `FLUSH`/`FUA`
-  barriers and published Generations remain durable.
+- **Clean detach**. Unmount the filesystem with `versionfs-cli fs unmount` before
+  running `versionfs-cli volume detach` against the worker control socket. Detach
+  flushes the live volume, releases the writer attachment, and stops the device.
+- **Worker death**. The ublk device tears down. Dirty uncommitted writes are lost.
+  Acknowledged `FLUSH`/`FUA` barriers and published Generations remain durable.
 
 ## 2. Failed I/O, Barriers, and Freeze Recovery
 
@@ -22,7 +25,7 @@ See [docs/cli-and-service.md](cli-and-service.md) for CLI/service flags and
   `operation_id` against `MetadataAuthority::get_operation` before admitting new
   writes. Never delete the barrier journal while a dirty barrier is pending.
 - **Stuck freeze / coordinator crash**: Run `CheckpointCoordinator::recover_pending_capture_detached`
-  (or `versionfs op status` / `versionfs op abort` if unstarted). If
+  (or `versionfs-cli op status` / `versionfs-cli op abort` if unstarted). If
   `publish_capture` already committed, detached recovery thaws the filesystem
   and reopens producer admission without duplicating publication.
 - **Never hot-rebase**: If a branch head moved, was deleted, or ownership was
@@ -32,7 +35,7 @@ See [docs/cli-and-service.md](cli-and-service.md) for CLI/service flags and
 ## 3. Retained Generation vs Live-Root Restore
 
 - **Live-root restore (latest acknowledged `FLUSH`/`FUA`)**: Reattach a fresh
-  worker (`versionfs volume attach`) to the branch's current `VolumeRoot`.
+  worker (`versionfs-cli volume attach`) to the branch's current `VolumeRoot`.
 - **Retained Generation restore**: Fork a new branch (`versionfs-cli branch create --name ... --base-generation ...`)
   from a retained `GenerationId` and attach a fresh writable device to the fork.
   An immutable Generation never absorbs journal-replay writes.
@@ -63,7 +66,7 @@ See [docs/cli-and-service.md](cli-and-service.md) for CLI/service flags and
 
 ## 7. Mark-Only Report Limits and Cumulative Growth
 
-- `versionfs report collect` uses `GcReportBudget` (clamped to server limits,
+- `versionfs-cli report collect` uses `GcReportBudget` (clamped to server limits,
   including `SERVER_MAX_SPILL_BYTES = 64 MiB`) and runs off a single read-only
   metadata snapshot without holding the commit gate during object I/O.
 - `GcReportSummary` is retained after `detail_expires_at` (`ReportExpired` on

@@ -18,8 +18,10 @@ protected-root range reads, structural extent diff, and the opt-in single-queue
 ublk adapter. P5 adds backend-neutral control records and toy-kv-backed
 integration tests for operation outcomes, grants, attachments, protections, and
 capture preparation. P6 adds a durable barrier coordinator, local recovery
-journal, and S3-backed live-root path; this implementation has not yet been
-qualified against real S3, ublk, or ext4. `DirtyVolume` remains volatile, while
+journal, and S3-backed live-root path. Raw ublk FLUSH and native FUA worker-loss
+recovery passed against Amazon S3 in P12. The production ublk path also passed
+ext4 fsync, freeze/thaw, and fresh-worker remount with the directory object
+store. `DirtyVolume` remains volatile, while
 the generic ublk adapter derives FLUSH/FUA capability from its supplied
 `BlockDevice`. P8 adds persistent native ordered logs, named artifacts, and their service/SDK
 lifecycle. P9 adds the typed, authorized, bounded `versionfsd` RPC service,
@@ -84,22 +86,24 @@ the abandoned attempt ID and restarts Step 1 with a fresh operation ID and
 drain. Branch lifecycle transitions (`create_branch`, `move_head`, `promote`,
 `delete_branch`, and `force_acquire_writer`) enforce exact revision/epoch CAS,
 explicit `discard_live_state` when durable live roots differ from head, and
-attachment/writer fencing without hot-rebasing a mounted device. Real Linux
-`fsfreeze`, clean-unmount, ublk, and real-S3 qualification remain pending.
+attachment/writer fencing without hot-rebasing a mounted device. The
+[P12 results](p12-benchmarks.md#filesystem-checkpoints-on-amazon-s3) cover
+successful freeze, thaw, clean unmount, and writable fork restore on ublk
+with real S3.
 
 ## Setup and tools
 
 Install Rust through rustup. `rust-toolchain.toml` selects the dated nightly and
 the rustfmt, Clippy, LLVM tools, and Rust source components. CI reads this file
 through `.github/actions/setup-rust`, so ordinary jobs share the local toolchain.
-Linux is the reference environment for the planned ublk integration and the
+Linux is the reference environment for ublk integration and the
 sanitizer jobs.
 
-The ublk binding is pinned to the published `libublk` `0.4.8` crate. Upstream
-`0.5.0` is not yet published in the registry. The `ublk-smoke` feature builds
-only the disposable P0 platform prototype; `ublk-adapter` builds the single-
-queue P4 transport, which can accept a P6 durable block device but is not yet
-qualified for durable FLUSH/FUA behavior.
+The ublk binding pins `libublk` `0.4.8`. The `ublk-smoke` feature builds the
+disposable RAM-backed prototype. The `ublk-adapter` feature builds the single-queue
+transport used by the durable volume and enabled on the CLI with `--ublk`. See
+the [P12 report](p12-benchmarks.md#privileged-ublk-flush-and-fua-qualification)
+for the privileged FLUSH/FUA and worker-loss evidence.
 
 `./dev` runs from the repository root even when invoked from another directory.
 It installs cargo-make if missing, then forwards arguments to cargo-make. Individual
@@ -198,7 +202,7 @@ retain checksum verification.
 
 `check`, `test`, and `safety` also support merge queues and manual runs. Dependabot
 checks both Cargo and GitHub Actions daily. Patch and minor Cargo updates remain
-enabled because the planned workspace includes hosted services and commands.
+enabled because the workspace includes hosted services and commands.
 
 Coverage is retained as an Actions artifact whenever a report exists. Configure
 the repository's `CODECOV_TOKEN` secret to enable Codecov uploads; without it,
@@ -218,16 +222,15 @@ GitHub repository features to be available.
   compaction smoke test, `write-perf` profiling job, engine chaos binary, KV
   benchmark, or engine-specific nextest override is claimed to exist here. Add
   Version FS failure campaigns with the protocols they validate.
-- The `cfg_aliases` vendored patch belongs to the KV engine's current dependency
-  graph. It is not needed by these dependency-free skeletons and is not copied.
-  Re-evaluate it when introducing dependencies that require it.
+- The workspace uses its own locked dependency graph. The upstream
+  `cfg_aliases` patch is specific to the toy-kv-engine workspace.
 - The upstream leak suppression is retained. Inactive Miri/loom examples are not
   copied; the upstream reason for disabling Miri concerns engine dependencies
   that this repository has not selected.
 - Ignore rules cover Rust output, profiles, and local settings; engine database
   directories and duplicate ignore entries are omitted.
 
-The real-S3 conformance lane is introduced with the S3 adapter in P1. It will use
-a dedicated test bucket/prefix and explicit credentials; ordinary CI and local
-checks never contact AWS. Do not point future conformance runs at a production
-bucket.
+The [Amazon S3 conformance lane](s3-conformance.md) uses a dedicated test bucket,
+prefix, and explicit credentials. CI runs the same conformance test against
+disposable RustFS. The [privileged GCP procedures](p12-benchmarks.md#ext4-freeze-crash-and-cli-ublk-qualification)
+cover kernel ublk and real ext4.

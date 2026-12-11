@@ -7,8 +7,8 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use versionfs_core::control::{AttachmentState, WriterGrant};
 use versionfs_core::format::{CaptureMode, ProvenanceBinding, ProvenanceContext};
@@ -223,11 +223,85 @@ pub struct WorkerConfig {
     pub control_socket: PathBuf,
     /// Heartbeat renewal interval.
     pub heartbeat_interval: Duration,
+    /// Expose a kernel ublk device while the worker serves requests.
+    pub ublk: bool,
+}
+
+type WorkerVolume =
+    DurableVolume<CachedMapStore<RemoteObjectStore>, ServiceClient, FileBarrierJournal>;
+
+struct LiveDevice {
+    volume: WorkerVolume,
+    detached: bool,
+}
+
+#[cfg(all(target_os = "linux", feature = "ublk-adapter"))]
+struct KernelVolume {
+    live: Arc<Mutex<LiveDevice>>,
+    heartbeat: Arc<AttachmentHeartbeat>,
+}
+
+#[cfg(all(target_os = "linux", feature = "ublk-adapter"))]
+impl BlockDevice for KernelVolume {
+    fn geometry(&self) -> versionfs_core::format::VolumeGeometry {
+        self.live.lock().unwrap().volume.geometry()
+    }
+
+    fn supports_fua(&self) -> bool {
+        self.live.lock().unwrap().volume.supports_fua()
+    }
+
+    fn dispatch(
+        &mut self,
+        request: BlockRequest<'_>,
+    ) -> Result<BlockResponse, versionfs_sdk::volume::BlockError> {
+        use versionfs_sdk::volume::BlockError;
+        let mut live = self
+            .live
+            .lock()
+            .map_err(|_| BlockError::Barrier("worker volume lock poisoned".into()))?;
+        if live.detached || self.heartbeat.is_fenced() {
+            return Err(BlockError::Barrier(
+                "worker attachment is fenced or detached".into(),
+            ));
+        }
+        live.volume.set_writer_grant(self.heartbeat.current_grant());
+        live.volume.dispatch(request)
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "ublk-adapter"))]
+struct KernelWorker {
+    shutdown: std::sync::mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<Result<i32, String>>>,
+}
+
+#[cfg(all(target_os = "linux", feature = "ublk-adapter"))]
+impl KernelWorker {
+    fn stop(&mut self) -> Result<(), String> {
+        let _ = self.shutdown.send(());
+        if let Some(thread) = self.thread.take() {
+            thread
+                .join()
+                .map_err(|_| "ublk worker panicked".to_owned())??;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "ublk-adapter"))]
+impl Drop for KernelWorker {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
 }
 
 /// Runs the block-server worker process until `Detach` or shutdown.
 #[cfg(unix)]
 pub fn run_worker_server(config: WorkerConfig) -> Result<(), String> {
+    if config.ublk && !cfg!(all(target_os = "linux", feature = "ublk-adapter")) {
+        return Err("--ublk requires Linux and the ublk-adapter feature".into());
+    }
     let client = ServiceClient::connect(config.endpoint.clone(), config.auth.clone())
         .map_err(|e| e.to_string())?;
     client.set_active_protection(Some(config.attachment.protection_id));
@@ -246,7 +320,7 @@ pub fn run_worker_server(config: WorkerConfig) -> Result<(), String> {
     let barrier_journal = FileBarrierJournal::open(&config.journal_dir)?;
     let capture_journal = FileCaptureJournal::open(&config.capture_dir)?;
 
-    let mut volume = DurableVolume::open(
+    let volume = DurableVolume::open(
         cached_store,
         client.clone(),
         barrier_journal,
@@ -273,7 +347,7 @@ pub fn run_worker_server(config: WorkerConfig) -> Result<(), String> {
     let mut coordinator = CheckpointCoordinator::new(capture_journal, CaptureConfig::default());
 
     let (stop_tx, stop_rx) = std::sync::mpsc::channel();
-    let mut heartbeat = AttachmentHeartbeat::start(
+    let heartbeat = Arc::new(AttachmentHeartbeat::start(
         client.clone(),
         config.branch_id,
         config.grant,
@@ -281,7 +355,7 @@ pub fn run_worker_server(config: WorkerConfig) -> Result<(), String> {
         config.heartbeat_interval,
         Some(stop_tx),
         alloc_op_id,
-    );
+    ));
 
     if let Ok(meta) = std::fs::symlink_metadata(&config.control_socket) {
         #[cfg(unix)]
@@ -338,13 +412,58 @@ pub fn run_worker_server(config: WorkerConfig) -> Result<(), String> {
         .set_nonblocking(true)
         .map_err(|e| format!("set_nonblocking: {e}"))?;
 
-    println!("READY {}", config.control_socket.display());
+    let live = Arc::new(Mutex::new(LiveDevice {
+        volume,
+        detached: false,
+    }));
+    #[cfg(all(target_os = "linux", feature = "ublk-adapter"))]
+    let mut kernel = if config.ublk {
+        let (shutdown, receiver) = std::sync::mpsc::channel();
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
+        let volume = KernelVolume {
+            live: Arc::clone(&live),
+            heartbeat: Arc::clone(&heartbeat),
+        };
+        let thread = std::thread::spawn(move || {
+            versionfs_sdk::ublk::run_device_with_ready(
+                "versionfs",
+                Arc::new(Mutex::new(volume)),
+                receiver,
+                move |id| {
+                    let _ = ready.send(id);
+                },
+            )
+            .map_err(|error| format!("ublk device failed: {error}"))
+        });
+        let mut kernel = KernelWorker {
+            shutdown,
+            thread: Some(thread),
+        };
+        match started.recv_timeout(Duration::from_secs(15)) {
+            Ok(id) => println!("UBLK /dev/ublkb{id}"),
+            Err(_) => {
+                let _ = std::fs::remove_file(&config.control_socket);
+                kernel.stop()?;
+                return Err("ublk device did not start".into());
+            }
+        }
+        Some(kernel)
+    } else {
+        None
+    };
 
-    let done = Arc::new(AtomicBool::new(false));
-    let mut detached_volume = false;
-    while !done.load(Ordering::Acquire) {
+    println!("READY {}", config.control_socket.display());
+    let result = loop {
         if stop_rx.try_recv().is_ok() {
-            break;
+            break Ok(());
+        }
+        #[cfg(all(target_os = "linux", feature = "ublk-adapter"))]
+        if kernel
+            .as_ref()
+            .and_then(|worker| worker.thread.as_ref())
+            .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            break Err("ublk device exited unexpectedly".into());
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -368,35 +487,41 @@ pub fn run_worker_server(config: WorkerConfig) -> Result<(), String> {
                     }
                 };
                 let mut should_exit = false;
+                let Ok(mut live) = live.lock() else {
+                    break Err("worker volume lock poisoned".into());
+                };
+                let LiveDevice { volume, detached } = &mut *live;
                 let resp = handle_worker_request(
                     req,
                     &client,
                     &config,
                     &heartbeat,
-                    &mut volume,
+                    volume,
                     &mut producer_gate,
                     &mut coordinator,
-                    &mut detached_volume,
+                    detached,
                     &mut should_exit,
                 );
                 let _ = send_worker_response(&mut stream, &resp);
                 if should_exit {
-                    done.store(true, Ordering::Release);
+                    break Ok(());
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
-                heartbeat.stop();
-                return Err(format!("accept failed: {e}"));
+                break Err(format!("accept failed: {e}"));
             }
         }
-    }
+    };
 
-    heartbeat.stop();
     let _ = std::fs::remove_file(&config.control_socket);
-    Ok(())
+    #[cfg(all(target_os = "linux", feature = "ublk-adapter"))]
+    if let Some(kernel) = kernel.as_mut() {
+        kernel.stop()?;
+    }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]

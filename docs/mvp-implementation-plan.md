@@ -2,17 +2,16 @@
 
 | Field | Value |
 | --- | --- |
-| Status | P0–P5 merged; P1 implementation complete with real-S3 run pending; P2 locally qualified; P6/P7 implementation in progress; release qualification pending |
+| Status | P0–P12 complete. The benchmark matrix and privileged Linux qualification passed. |
 | Created | 2026-10-23 |
 | Design baseline | [RFC-001](../rfcs/001-version-fs.md) and the block-volume revision of [RFC-002](../rfcs/002-version-fs-mvp.md) |
 | Target | Version FS v0 |
 
 This plan implements the block-volume MVP from RFC-002. It supersedes the earlier
 directory-scanning plan. RFC-001 owns system semantics; RFC-002 owns mechanisms,
-durability boundaries, and release criteria. P0–P5 are merged. P1 implementation is complete, with its dedicated real-S3 run
-pending; P6/P7 implementation and release qualification remain in progress. Writing
-this plan or building a smoke harness does not establish remote durability or
-benchmark evidence.
+durability boundaries, and release criteria. P12 records the real-S3 and
+privileged Linux release runs, including the end-to-end durable barrier evidence
+for P6.
 
 ## 1. Release outcome
 
@@ -137,16 +136,17 @@ durability, remote storage, or Generation publication.
 - [x] Exercise duplicates, wrong/corrupt/missing objects, lost upload replies,
   and storage outages against a deterministic backend; add a guarded, opt-in real-S3
   conformance test.
-- [ ] Configure the dedicated test identity without object deletion, ensure its
+- [x] Configure the dedicated test identity without object deletion, ensure its
   prefix has no lifecycle expiration, then run the real-S3 conformance test against
   a dedicated `versionfs-test-*` bucket and retain request evidence before claiming
   external-backend qualification.
 
 **Exit evidence:** deterministic tests verify conditional reuse, corrupt/missing
 object rejection, ambiguous-upload recovery, bounded paging/transfers, and workspace
-scoping. The ignored real-S3 test exercises the same API without running in ordinary
-CI; an actual dedicated-bucket run remains pending. The public adapter has no DELETE
-or overwrite method, and the real-S3 role must have no object-delete permission.
+scoping. The ignored test passed against a dedicated Amazon S3 bucket from GCP
+with a prefix-scoped role and no lifecycle expiration. See the
+[conformance evidence](s3-conformance.md#amazon-s3-conformance-evidence).
+Real-S3 outage and release benchmark campaigns remain in P12.
 
 ### P2. MetadataAuthority and toy-kv
 
@@ -272,19 +272,35 @@ publication, or device fencing integration, which remain in P6/P7/P9.
 
 ### P6. Durable barriers and live volume recovery
 
-- [ ] Create the zero-volume workspace/initial Generation after its immutable graph
-  is durable, then attach under an exact grant and protected base.
-- [ ] Record internal barrier ID/boundary/sealed dirty state outside the volume.
-  Upload extents/map paths under protected preparation, then atomically CAS the
-  live root/revision, receipt, and preparation outcome.
-- [ ] Acknowledge FLUSH/FUA only after S3 and authority durability. Honor preflush
-  dependency ordering and native FUA or the qualified kernel emulation path.
-  Persist the prefix through and including the tagged payload before FUA completion;
-  combined preflush/data/FUA persists earlier writes before payload execution.
-- [ ] Block later writes through the initial persistence cut; reconcile unknown
-  replies with the same ID and preserve dirty bytes/protection. Renew long barriers.
-- [ ] Restore the current live root on a new attachment after worker loss, including
-  acknowledged barriers beyond the last Generation. Stop fenced/failed old devices.
+The SDK and service implement the durable barrier path. Qualification combines
+deterministic authority and SDK fault injection with privileged Linux runs.
+The real-S3 worker-loss and transport-outage campaigns exercise the production
+object-store adapter. The combined ext4 preflush/FUA ordering trace uses a
+directory object store on Persistent Disk.
+
+- [x] Qualify zero-volume initialization and attachment. The barrier-authority
+  suite rejects mismatched object namespaces at create and open, and the P11
+  campaigns exercise lost replies and exact-grant replay
+  ([evidence](p11-fault-campaigns.md)).
+- [x] Verify protected preparation and atomic publication of the live root,
+  revision, receipt, and preparation outcome. See
+  `prepared_live_root_commit_is_atomic_replayable_and_keeps_attachment_base_protected`
+  in `versionfs-service/tests/control_authority.rs`.
+- [x] Verify acknowledged FLUSH and native FUA through ublk with real Amazon S3.
+  Verify both persistence boundaries of a combined ext4 preflush/FUA write
+  using the privileged ordering trace on Persistent Disk
+  ([S3 recovery](p12-benchmarks.md#privileged-ublk-worker-loss-on-amazon-s3),
+  [ordering trace](p12-benchmarks.md#combined-ext4-preflush-and-fua-on-ublk)).
+- [x] Verify same-ID replay, blocked overtaking writes, preserved preparations,
+  and slow-operation renewal under deterministic faults. The privileged S3
+  transport test verifies that the original prepared barrier can commit once
+  after transport resumes
+  ([P11 evidence](p11-fault-campaigns.md),
+  [kernel outage](p12-benchmarks.md#kernel-ublk-flush-during-an-amazon-s3-transport-outage)).
+- [x] Verify fresh-worker recovery beyond the last Generation after SIGKILL
+  with real S3. The barrier-authority suite verifies that mounted workers are
+  fenced on head move, branch deletion, and terminal writer expiry
+  ([S3 recovery](p12-benchmarks.md#privileged-ublk-worker-loss-on-amazon-s3)).
 
 **Exit evidence:** worker destruction loses only permitted volatile writes;
 acknowledged FLUSH/FUA data, including the tagged payload itself, returns from an
@@ -307,8 +323,8 @@ their mutation protocols and connects them to this same coordinator.
 - [x] Add RFC-002's provenance-capable v2 descriptor and bounded context format,
   typed evidence edges, and golden vectors. Keep v1 bytes stable and inspect
   legacy descriptors as explicitly unattributed. The core codec, graph proof,
-  and capture-time binding implement this slice; the complete provenance release
-  gate remains pending and this does not yet qualify I16.
+  and capture-time binding implement this slice. Provenance acceptance
+  evidence is covered across P7, P9, P10, and P11.
 - [x] Bind explicit provenance at capture admission and in request fingerprints;
   protect its context root during preparation, then publish/retain its verified
   required graph with the descriptor and reconcile the original binding on lost
@@ -355,11 +371,12 @@ On first publication, the authenticated caller must match the context's
 recording principal. A retry with mismatching provenance cannot replace a
 committed binding. Identical view roots can be published in different
 Generations with distinct verified contexts.
-This qualifies the backend-neutral P7 coordinator and authority protocols against
-toy-kv, the `FilesystemBoundary` trait, and test object stores; real Linux
-`fsfreeze`, real clean-unmount, ext4 journal replay on a writable fork, ublk
-integration, real-S3 runs, and the remaining I16 gates (protected inspection,
-retention closure, and acceptance campaigns) remain pending in P9/P10/P11/P12.
+The backend-neutral P7 coordinator and authority protocols are qualified
+against toy-kv and test object stores. The privileged
+[filesystem checkpoint campaigns](p12-benchmarks.md#filesystem-checkpoints-on-amazon-s3)
+cover real freeze/thaw, clean unmount, and writable fork restore with Amazon S3.
+P9, P10, and P11 record I16 evidence for protected inspection, retention closure,
+and failure handling.
 
 ### P8. Native logs and artifacts
 
@@ -384,8 +401,8 @@ fresh capture/drain under P7's existing protocol; native artifact identity
 (`ArtifactId`) is explicit and never inferred from a path; inline (`<= 64 KiB`)
 and 4 MiB chunked artifacts round-trip through published `GenerationDescriptorV2`
 graphs. This qualifies the backend-neutral P8 native-view protocols against
-toy-kv and test object stores; CLI/service transport wiring and real-S3 runs
-remain pending in P9/P12.
+toy-kv and test object stores. P9 covers CLI and service wiring, and P12
+records real-S3 native log and report runs.
 
 ### P9. SDK, service, and CLI lifecycle
 
@@ -407,11 +424,12 @@ remain pending in P9/P12.
 
 **Exit evidence:** `versionfs-service/tests/service_lifecycle.rs` and
 `versionfs-cli/tests/cli_lifecycle.rs` exercise separate `versionfsd` and
-`versionfs volume serve` processes against `ToyKvMetadataAuthority` and
+`versionfs-cli volume serve` processes against `ToyKvMetadataAuthority` and
 `DirectoryObjectStore` with clean-cache lazy attach on Worker B, no hidden
 dependency on Worker A, explicit unconfirmed format rejection, and protected
-provenance inspection. Real Linux `ublk`, real `mkfs.ext4`/`mount`/`fsfreeze`,
-and real S3 qualification remain pending in P12 / ignored tests.
+provenance inspection. The privileged CLI test also formats, mounts, detaches,
+and remounts a kernel ublk device with a fresh worker and verifies the payload
+([evidence](p12-benchmarks.md#ext4-freeze-crash-and-cli-ublk-qualification)).
 
 ### P10. Retention and mark-only reports
 
@@ -436,7 +454,8 @@ reports, disk-spill visited sets, and `ReportExpired` summary preservation.
 evidence vs `optional_links` exclusion, disk spill (`max_in_memory_visited = 2`),
 uncertain `Preparing` operations, budget exhaustion, and `ReportExpired` against
 `ToyKvMetadataAuthority` and `DirectoryObjectStore` with zero object deletions.
-Real S3 inventory/report qualification remains pending in P12 / ignored tests.
+The [Amazon S3 log/report campaigns](p12-benchmarks.md#native-logs-and-reporting-on-amazon-s3)
+exercise inventory and mark-only reporting on the real backend.
 
 ### P11. Integrated recovery and fault campaigns
 
@@ -460,22 +479,122 @@ RFC-002 Section 16.2 failure-injection gates against `ToyKvMetadataAuthority`
 WAL persistence and `DirectoryObjectStore`: API/device acknowledgements match
 persisted state, old immutable Generations never absorb journal-replay writes,
 and no failure weakens ordering, durability, retention, or authorization. Real
-Linux `ublk`/`ext4`/`fsfreeze` kernel-emulation campaigns and real-S3 outage
-runs remain in P12.
+Linux `ublk`/`ext4`/`fsfreeze` and real-S3 outage evidence is recorded in
+[P12](p12-benchmarks.md).
 
 ### P12. Benchmarks and operator handoff
 
 - [x] Complete deterministic race and capacity gates deferred from P11:
   concurrent report-vs-pin/reader integration and `GcSpillBudget` /
   `WorkspaceObjectCache` capacity eviction (`versionfs-service/tests/p12_qualification.rs`).
-- [ ] Run remaining real-environment scenarios from RFC-002 Section 14.3 and P11:
-  real Linux `ublk`/`ext4`/`fsfreeze` kernel-emulation campaigns, real-S3 outage
-  and conformance runs, 100/1000 GiB capacity, 1,000,000-file filesystem
-  fixture, and 100 GiB content.
+- [x] Compare empty and sparsely populated 1, 100, and 1,000 GiB volumes locally.
+  Record object reads for worker open/reopen and branch forks, and verify a
+  durable final-sector read after reopen ([benchmarks](p12-benchmarks.md)).
+- [x] Verify raw kernel ublk FLUSH, native FUA, and worker reopen against toy-kv
+  WAL and a test object store on privileged Linux ([evidence](p12-benchmarks.md#privileged-ublk-flush-and-fua-qualification)).
+- [x] Kill a real ublk worker after acknowledged FLUSH and FUA plus a later
+  volatile write. Reattach from preserved WAL and object storage with a fresh
+  journal ([evidence](p12-benchmarks.md#privileged-ublk-worker-loss)).
+- [x] Repeat raw kernel ublk FLUSH and FUA worker-loss recovery against real
+  Amazon S3, preserving the toy-kv WAL and reopening with a fresh journal
+  ([evidence](p12-benchmarks.md#privileged-ublk-worker-loss-on-amazon-s3)).
+- [x] Interrupt the prepared barrier upload over real Amazon S3 transport and
+  verify failed FLUSH, unchanged live state, and retry of the same operation
+  ([evidence](p12-benchmarks.md#amazon-s3-transport-outage)).
+- [x] Verify kernel ublk returns I/O errors for FLUSH and later writes during
+  a real S3 client transport outage. Retry FLUSH through the kernel and verify
+  the original commit ([evidence](p12-benchmarks.md#kernel-ublk-flush-during-an-amazon-s3-transport-outage)).
+- [x] Verify ext4 file fsync and real freeze/thaw on durable ublk, followed by
+  clean unmount and fresh-worker mount with journal replay disabled
+  ([evidence](p12-benchmarks.md#durable-ext4-on-ublk)).
+- [x] Publish a real ext4 frozen checkpoint while servicing ublk I/O during
+  freeze and thaw. Mount a writable fork and verify source isolation
+  ([evidence](p12-benchmarks.md#frozen-ext4-checkpoint-and-writable-fork)).
+- [x] Publish a real ext4 clean-unmount checkpoint over ublk. Verify the
+  source is unmounted and the writable fork needs no journal replay
+  ([evidence](p12-benchmarks.md#clean-unmount-ext4-checkpoint-and-writable-fork)).
+- [x] Publish frozen and clean-unmount ext4 checkpoints through ublk on
+  real S3 and verify isolated writes on fresh forks
+  ([evidence](p12-benchmarks.md#filesystem-checkpoints-on-amazon-s3)).
+- [x] Compare the three checkpoint modes on matched pre-synced ext4
+  fixtures over ublk on GCP, with writable-fork readback
+  ([evidence](p12-benchmarks.md#matched-ext4-checkpoint-modes)).
+- [x] Trace a combined ext4 preflush/data/FUA bio and verify earlier data
+  is durable before the tagged write executes, with the tagged payload
+  durable before completion ([evidence](p12-benchmarks.md#combined-ext4-preflush-and-fua-on-ublk)).
+- [x] Compare empty and 2,048-extent maps at 1, 100, and 1,000 GiB over real
+  ublk on Persistent Disk, including final-sector and fork recovery
+  ([evidence](p12-benchmarks.md#privileged-ublk-capacity-matrix)).
+- [x] Compare empty and 16-extent 1, 100, and 1,000 GiB volumes over ublk
+  on real S3. Verify the allocated sectors, unwritten gap, and final
+  sector after fork attach
+  ([evidence](p12-benchmarks.md#sparse-capacity-on-amazon-s3)).
+- [x] Run the 2,048-extent, 25-fork capacity cases at 1, 100, and 1,000 GiB
+  on real S3 and verify all written sectors on a fresh ublk fork
+  ([evidence](p12-benchmarks.md#sparse-capacity-on-amazon-s3)).
+- [x] Run the 1,000-, 100,000-, and 1,000,000-file ext4 workloads over ublk on
+  GCP Persistent Disk. Verify every surviving file and sparse, memory-mapped,
+  and Git state on a fresh read-only mount
+  ([evidence](p12-benchmarks.md#privileged-ext4-file-count-workload)).
+- [x] Repeat the 1,000- and 100,000-file ext4 workloads with real Amazon S3 from GCP.
+  Verify every surviving file and sparse, memory-mapped, and Git state on
+  a fresh read-only mount ([evidence](p12-benchmarks.md#amazon-s3-backend)).
+- [x] Compare shuffled 4 KiB and sequential 64 KiB and 1 MiB application writes
+  over ublk on GCP Persistent Disk, with one sync per case and fresh-worker
+  readback ([evidence](p12-benchmarks.md#privileged-ublk-raw-write-sizes)).
+- [x] Compare 4 KiB partial-extent updates with a cold and primed Version FS
+  object cache on GCP Persistent Disk. Count backing GETs and verify flushed
+  bytes through a fresh worker
+  ([evidence](p12-benchmarks.md#cold-and-primed-partial-extent-updates)).
+- [x] Measure dense 1 GiB and 100 GiB ext4 files and compare a 4 KiB overwrite and append
+  over ublk on GCP Persistent Disk. Verify the entire file on a fresh mount
+  ([evidence](p12-benchmarks.md#privileged-ext4-large-content-workload)).
+- [x] Publish 1,000 no-change checkpoints and compare 1, 10, and 100 forks
+  at the 10-, 100-, and 1,000-checkpoint milestones on GCP Persistent Disk.
+  Verify independent fork writes, promotion, and reset
+  ([evidence](p12-benchmarks.md#generation-history-and-branch-fan-out)).
+- [x] Append 100,000 native log records in batches of 100 and 1,000 on GCP
+  Persistent Disk. Verify checkpoint and fork retention after live trim and
+  complete a mark-only report
+  ([evidence](p12-benchmarks.md#native-logs-and-mark-only-reporting-at-100000-records)).
+- [x] Append 100,000 native log records individually on GCP Persistent Disk.
+  Verify all retained records and the attachment through a checkpoint fork
+  after live trim ([evidence](p12-benchmarks.md#single-record-appends-on-persistent-disk)).
+- [x] Repeat the 100,000-record workload in batches of 100 and 1,000 on real
+  Amazon S3, including fork readback after trim and mark-only inventory
+  ([evidence](p12-benchmarks.md#native-logs-and-reporting-on-amazon-s3)).
+- [x] Repeat the 100,000-record workload with one record per append on real
+  Amazon S3. Publish a checkpoint and verify all records through the fork
+  after live trim
+  ([evidence](p12-benchmarks.md#single-record-appends-on-amazon-s3)).
+- [x] Compare cold and primed checkpoint working-set reads with a cold
+  full-image export on GCP Persistent Disk. Verify allocated bytes and
+  zero-filled gaps in the export
+  ([evidence](p12-benchmarks.md#checkpoint-recovery-working-set-and-image-export)).
+- [x] Compare cold and primed ext4 checkpoint-fork mounts over ublk on GCP
+  Persistent Disk, with fresh workers and byte-for-byte working-set readback
+  ([evidence](p12-benchmarks.md#cold-and-primed-ext4-mount-working-set)).
+- [x] Measure authority metadata growth across 1,000 cycles of FUA
+  barrier, append, and heartbeat operations. Compare all 4,000 outcomes
+  after WAL reopen and clock advance
+  ([evidence](p12-benchmarks.md#authority-outcome-lifetime-growth)).
+- [x] Verify the 1 GiB dense ext4 large-content workload on real S3 from
+  GCP, including overwrite, append, and full read-only verification
+  ([evidence](p12-benchmarks.md#large-content-on-amazon-s3)).
+- [x] Verify the 1,000,000-file ext4 workload over ublk on Amazon S3 from
+  GCP, including verification of all 999,999 surviving files after a fresh
+  read-only mount ([evidence](p12-benchmarks.md#amazon-s3-backend)).
+- [x] Qualify abrupt failure during a real ext4 freeze over ublk and CLI
+  device integration ([evidence](p12-benchmarks.md#ext4-freeze-crash-and-cli-ublk-qualification)).
+- [x] Verify the full 100 GiB ext4 workload on Amazon S3, including the
+  overwrite and appended tail
+  ([evidence](p12-benchmarks.md#large-content-on-amazon-s3)).
+  Use the P11 evidence index and the P12 run records for the Linux and real-S3
+  fault cases, including which cases use deterministic fault injection.
 - [x] Measure local deterministic baseline (`versionfs-service/examples/p12_bench.rs`,
   recorded in [docs/p12-benchmarks.md](p12-benchmarks.md)) with exact revisions,
-  WAL/geometry settings, object counts, and bytes uploaded; real S3 and Linux
-  `ublk`/`ext4` distributions remain pending a privileged host + S3 bucket.
+  WAL/geometry settings, object counts, and bytes uploaded. The benchmark
+  report also records the privileged Linux and real S3 measurements.
 - [x] Publish runbooks ([docs/runbooks.md](runbooks.md)) for device
   privilege/lifecycle, failed I/O/freeze recovery, retained versus live-root
   restore, persistent metadata, old-backup offline recovery, no-delete/lifecycle

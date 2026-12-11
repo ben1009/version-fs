@@ -11,6 +11,7 @@ publish = false
 
 [features]
 s3-emulator = []
+ublk-qualification = ["versionfs-sdk/ublk-adapter"]
 
 [dependencies]
 async-trait = "=0.1.92"
