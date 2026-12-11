@@ -3,7 +3,7 @@
 [![Test](https://github.com/ben1009/version-fs/actions/workflows/test.yml/badge.svg)](https://github.com/ben1009/version-fs/actions/workflows/test.yml)
 [![codecov](https://codecov.io/gh/ben1009/version-fs/graph/badge.svg)](https://codecov.io/gh/ben1009/version-fs)
 
-**Branch your entire agent workspace, not just its source code.**
+**Resume an agent workspace on a new worker, and inspect what the agent recorded using the same Generation ID.**
 
 Version FS is a versioned storage substrate for agents and automated workloads.
 Mount a workspace as a Linux block device and use ordinary filesystems, editors,
@@ -12,8 +12,10 @@ branches, and resume on a fresh worker without rebuilding the prepared environme
 or copying the entire disk.
 
 A **Generation** binds the captured block-volume state, native ordered logs,
-named artifacts, and provenance into one immutable version. The compute worker
-is disposable; acknowledged durable state survives independently of it.
+named artifacts, and optional provenance into one immutable version. It gives
+agents a version they can resume and operators a version they can inspect.
+The original worker and its local cache need not survive; the durable object
+store and Metadata Authority must remain available.
 
 ## Why Version FS
 
@@ -34,6 +36,65 @@ of storage, with the evidence produced by each attempt attached to its version.
 
 These approaches are complementary. Version FS does not replace Git's
 source-level merge semantics or a runtime's process-memory snapshot facility.
+
+### A resumable workspace is also an inspectable version
+
+Forking alone is not the differentiator. Sandbox and VM platforms already
+offer snapshot and fork mechanisms (for example,
+[Daytona](https://www.daytona.io/docs/en/scale/) and
+[Modal](https://modal.com/docs/guide/sandbox-persistence)).
+Version FS focuses on the meaning of a retained storage version: the same
+Generation ID identifies both the saved workspace and its recorded evidence.
+
+```mermaid
+flowchart TD
+    ID["Generation ID"] --> CAT["Metadata Authority / catalog"]
+    CAT --> G["Immutable Generation descriptor"]
+    G --> V["Volume root"]
+    G --> L["Native logs root"]
+    G --> A["Artifacts root"]
+    G -->|Optional recorded context| P["ProvenanceContext"]
+    V --> D["Files, Git, dependencies, datasets"]
+    L --> E["Recorded events and tool logs"]
+    A --> O["Reports, outputs, named artifacts"]
+    P --> C["Actor, execution, session, task, reason, trace"]
+    P --> RL["Required logs root"]
+    P --> RA["Required artifacts root"]
+```
+
+The optional [ProvenanceContext](docs/storage-format-v2.md#3-provenance-context-object)
+is an immutable content-addressed object, not just a mutable tag. It records
+the authenticated recording principal and supplied attribution fields.
+Its required log and artifact roots are
+[strong evidence references](docs/storage-format-v2.md#4-strong-evidence-edges):
+graph verification checks them, and retention must account for them even if
+they differ from the Generation's ordinary roots.
+
+Agents explicitly supply context and record logs or artifacts. Version FS
+does not automatically capture complete prompts, conversations, tool calls,
+or process memory, and supplied attribution claims are not proof that every
+reported action occurred.
+
+### Demonstrated: discard the worker, keep the version
+
+The existing [two-worker lifecycle test](versionfs-cli/tests/cli_lifecycle.rs)
+exercises this property with a directory-backed object store and persistent
+toy-kv metadata:
+
+1. Worker A writes and flushes data, records a log and an artifact, and
+   publishes Generation G1 with provenance.
+2. Create a candidate branch from G1, detach Worker A, and delete its entire
+   local state directory.
+3. Promote the candidate back to the main branch, explicitly discarding
+   later live state.
+4. Start Worker B with an empty cache and verify the checkpointed block data.
+5. Use the original G1 ID to inspect the recorded actor and sanitized reason,
+   read the native log, and retrieve the named artifact.
+
+This demonstrates worker-independent storage recovery and evidence inspection,
+not recovery from S3 alone or restoration of a running process. The test
+retains the Metadata Authority and object store. See the
+[operator runbooks](docs/runbooks.md) for lifecycle and recovery boundaries.
 
 ### Where the advantages come from
 
