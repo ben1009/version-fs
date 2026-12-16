@@ -3,19 +3,48 @@
 [![Test](https://github.com/ben1009/version-fs/actions/workflows/test.yml/badge.svg)](https://github.com/ben1009/version-fs/actions/workflows/test.yml)
 [![codecov](https://codecov.io/gh/ben1009/version-fs/graph/badge.svg)](https://codecov.io/gh/ben1009/version-fs)
 
-**Resume an agent workspace on a new worker, and inspect what the agent recorded using the same Generation ID.**
+**Versioned block storage for AI agents and automated workloads, built in Rust.**
 
-Version FS is a versioned storage substrate for agents and automated workloads.
-Mount a workspace as a Linux block device and use ordinary filesystems, editors,
-shells, build tools, and Git. Checkpoint the workspace, fork independent writable
-branches, and resume on a fresh worker without rebuilding the prepared environment
-or copying the entire disk.
+Checkpoint a workspace, fork independent writable branches, and resume on a
+fresh Linux worker without copying the entire disk. Use ordinary filesystems,
+editors, shells, build tools, and Git through a standard block device.
 
 A **Generation** binds the captured block-volume state, native ordered logs,
-named artifacts, and optional provenance into one immutable version. It gives
-agents a version they can resume and operators a version they can inspect.
-The original worker and its local cache need not survive; the durable object
-store and Metadata Authority must remain available.
+named artifacts, and optional provenance into one immutable, inspectable
+version. Version FS separates compute from durable storage through immutable
+objects, persistent copy-on-write B+ trees, and transactional metadata.
+The original worker and its local cache need not survive; the Metadata
+Authority and durable object store must remain available.
+
+**Status:** v0 MVP implementation and documented functional qualification
+are complete. This is not a claim of production readiness.
+
+[Quick Start](#quick-start) · [Generation Model](#generation-model) ·
+[Architecture](#architecture) · [Durability](#durability-and-recovery) ·
+[Qualification](#qualification-results)
+
+## Quick Start
+
+On Linux with the pinned Rust toolchain, Bash and Python 3:
+
+```bash
+git clone https://github.com/ben1009/version-fs.git
+cd version-fs
+./scripts/two-worker-demo.sh
+```
+
+The [demo script](scripts/two-worker-demo.sh) builds the service and CLI, starts
+a local Metadata Authority and directory object store, writes and flushes
+blocks on Worker A, publishes G1 with provenance, deletes Worker A's local
+state, then forks G1 and verifies the saved bytes on Worker B with a clean cache.
+It uses the socket-only block path, requires no S3 credentials or privileged
+ublk device, and cleans up its temporary data on exit.
+
+The broader [two-worker lifecycle test](versionfs-cli/tests/cli_lifecycle.rs)
+also exercises promotion and retrieval of logs and artifacts by Generation ID.
+For the kernel block device, ext4 mount, real object-store setup, and recovery
+procedures, see the [operator runbooks](docs/runbooks.md) and
+[CLI/service guide](docs/cli-and-service.md).
 
 ## Why Version FS
 
@@ -36,6 +65,8 @@ of storage, with the evidence produced by each attempt attached to its version.
 
 These approaches are complementary. Version FS does not replace Git's
 source-level merge semantics or a runtime's process-memory snapshot facility.
+
+## Generation Model
 
 ### A resumable workspace is also an inspectable version
 
@@ -152,21 +183,6 @@ page cache. Process memory and external database snapshots are outside the
 current MVP; the [planned timestamp service](#branches-and-timestamped-versions)
 will coordinate their version bindings.
 
-### Trade-offs and qualification
-
-Version FS prioritizes structural sharing, durable publication, and independently
-readable versions over minimum synchronous-write latency. The current 64 KiB
-extent format can amplify small random writes, and durable barriers include
-object-store I/O and a metadata commit. Cold reads incur remote fetch latency.
-Physical garbage collection is deferred beyond v0. A cheap fork is not a
-guarantee of a warm-cache mount or faster I/O than a local disk.
-
-The [P12 qualification report](docs/p12-benchmarks.md) records real Amazon S3
-campaigns covering one million ext4 files, a 100 GiB file, 100,000 native log
-appends, and acknowledged ublk writes recovered after worker loss. It also
-records the benchmark provenance limitations. These are functional and workload
-qualification results, not claims of comparative performance leadership.
-
 ## Architecture
 
 ```mermaid
@@ -180,11 +196,20 @@ flowchart TD
     LOGS["Native ordered logs"] -->|"Append and read"| CLIENT
     WORKER --> CLIENT
     CLIENT -->|"Authenticated RPC"| SERVICE["versionfsd"]
-    SERVICE --> AUTH["Metadata Authority<br/>Branches, live roots, Generations, and writer leases"]
-    SERVICE --> OBJECTS["Immutable object store<br/>Extents, maps, log segments, and artifacts"]
-    AUTH --> KV["toy-kv-engine with WAL"]
-    AUTH -.-> PG["PostgreSQL · future"]
-    OBJECTS --> BACKENDS["Amazon S3, Google Cloud Storage, or local directory"]
+    SERVICE --> AUTH
+    SERVICE --> OBJECTS
+    subgraph CP["Control plane"]
+        AUTH["Metadata Authority: branch revisions, live roots, Generations, writer leases / epochs"]
+        AUTH --> KV["Transactional metadata: toy-kv-engine with WAL"]
+        AUTH -.-> PG["PostgreSQL adapter (planned)"]
+    end
+    subgraph DP["Data plane"]
+        OBJECTS["Immutable typed objects"]
+        OBJECTS --> MAP["Persistent B+ tree map nodes"]
+        OBJECTS --> DATA["64 KiB extents"]
+        OBJECTS --> VIEWS["Log segments / artifacts / provenance"]
+        OBJECTS --> BACKENDS["Amazon S3 / Google Cloud Storage / local directory"]
+    end
 ```
 
 The volume worker serves filesystem I/O and buffers ordinary writes locally.
@@ -198,7 +223,126 @@ The Metadata Authority currently uses toy-kv-engine for transactions and WAL
 recovery. A future PostgreSQL adapter would implement the same authority contract.
 See the [toy-kv-engine architecture](https://github.com/ben1009/toy-kv-engine#architecture).
 
-### Branches and timestamped versions
+### Copy-on-write and structural sharing
+
+The authority holds the current branch root and retained Generation
+descriptors. Immutable map nodes resolve logical block ranges to extent
+objects. Forking initially shares the existing roots; a later write creates
+changed extents and the affected map paths.
+
+```mermaid
+flowchart TD
+    G1["G1 volume root"] --> R1["Original map root"]
+    G2["G2 volume root"] --> R2["New map root"]
+    R1 --> A1["Original map path"]
+    R2 --> A2["Copied map path"]
+    R1 --> B["Shared unchanged subtree"]
+    R2 --> B
+    A1 --> E1["Original extent"]
+    A2 --> E2["New extent"]
+    A1 --> E3["Shared unchanged extent"]
+    A2 --> E3
+```
+
+This is a logical illustration of structural sharing, not a literal encoding
+of every B+ tree node. The old Generation remains independently readable.
+Reading G2 does not require replaying G1. A fresh worker resolves the root and
+fetches only the required nodes and extents; a full image export is a separate
+operation.
+
+## Durability and Recovery
+
+### Durable write path
+
+```mermaid
+flowchart TD
+    W["Ordinary WRITE"] --> D["Worker-local dirty overlay"]
+    D --> F["FLUSH / FUA barrier"]
+    F --> U["Persist changed extents and immutable map objects"]
+    U --> M["Authority: validate writer grant / epoch and commit live root"]
+    M --> ACK["Acknowledge durable live volume"]
+```
+
+The diagram shows the successful logical barrier path, not every retry or
+journal transition. No object-store I/O runs inside the metadata commit
+transaction. Writer grants, epochs, branch revisions and operation IDs
+protect publication and recovery across ownership changes and uncertain
+outcomes. If a barrier is pending, the worker reconciles the recorded
+operation before admitting new writes; recovery must respect the
+[operator runbooks](docs/runbooks.md#2-failed-io-barriers-and-freeze-recovery).
+
+### Acknowledgement levels
+
+| Operation | Acknowledgement | Meaning |
+| --- | --- | --- |
+| Normal block WRITE | `local_volatile_only` | Accepted locally; dirty data may be lost on worker failure. |
+| FLUSH / FUA | `durable_live_volume` | Durable branch live VolumeRoot; does not publish a Generation. |
+| Native log append | `durable_log_range` | Durable contiguous sequence range on the live branch. |
+| Checkpoint | `published_generation` | Immutable retained descriptor binding volume, logs, artifacts and provenance under the declared capture mode. |
+
+Durability across worker replacement assumes both durable backends survive.
+A fresh worker can attach the latest live root, or fork a retained Generation
+for an independent writable restore. These are distinct recovery operations.
+A block-cut checkpoint does not include filesystem page-cache data that has
+not reached the device; filesystem-consistent capture uses the SDK coordinator
+with a filesystem freeze or clean-unmount boundary. Neither implies
+application-consistent memory or process restoration.
+
+See [CLI/service acknowledgement and capture contracts](docs/cli-and-service.md)
+and the [storage format](docs/storage-format-v2.md).
+
+## Qualification Results
+
+The [P12 qualification report](docs/p12-benchmarks.md) documents actual
+Linux/ublk/ext4, directory-store, and Amazon S3 test campaigns. Selected
+results illustrate the scope of the implemented storage lifecycle:
+
+| Scenario | Recorded result |
+| --- | --- |
+| [Sparse capacity on S3](docs/p12-benchmarks.md#sparse-capacity-on-amazon-s3) | 1, 100 and 1,000 GiB virtual volumes; fresh fork readback verified. A 2,048-extent fixture also passed at each capacity. |
+| [Million-file ext4 on S3](docs/p12-benchmarks.md#amazon-s3-backend) | 1,000,000 files created; all 999,999 surviving files verified on a fresh read-only mount after the workload's unlink. |
+| [Large content on S3](docs/p12-benchmarks.md#large-content-on-amazon-s3) | 100 GiB written and synced; full byte readback covered by two segments after a benchmark-service restart. |
+| [Native logs on S3](docs/p12-benchmarks.md#native-logs-and-reporting-on-amazon-s3) | 100,000 records; retained checkpoint fork verified after live trim, including separate batch-size and single-record runs. |
+| [Generation history and branch fan-out](docs/p12-benchmarks.md#generation-history-and-branch-fan-out) | 1,000 checkpoints, 111 forks with independent writes, promotion and reset verified using the directory backend. |
+
+### Sparse volume and fork cost
+
+In the local sparse-capacity experiment, each size used the same small
+workload, a fresh directory-backed object store and a toy-kv WAL authority.
+
+| Virtual capacity | Populated reopen (object GETs) | Create 25 forks (object GETs) |
+| ---: | ---: | ---: |
+| 1 GiB | 2 | 0 |
+| 100 GiB | 2 | 0 |
+| 1,000 GiB | 2 | 0 |
+
+These are single observations on sparse fixtures, not an asymptotic
+performance proof. The S3 populated fixtures independently verified fresh
+fork attachment with four map-adapter GETs at each capacity. They do not
+measure full filesystem mount or complete data readback latency.
+
+Some historical campaigns lack the exact post-patch source revision; the
+100 GiB resumed readback used an operator-modified harness, and the
+million-file S3 rerun was performed at a recorded commit. See the
+[revision provenance](docs/p12-benchmarks.md#revision-provenance) and
+per-workload configurations for timings and caveats. These are functional
+and scale qualification results, not comparative performance leadership.
+
+## Correctness & Verification
+
+| Mechanism / campaign | Scope |
+| --- | --- |
+| Authority contract and transaction tests | Conditional publication, ownership/fencing, operation replay |
+| Typed graph verification and retention protections | Validate reachable objects, strong evidence references, protection deadlines |
+| Worker-loss / SIGKILL campaigns | Acknowledged FLUSH/FUA recovery with a fresh worker |
+| S3 transport-outage campaigns | Error propagation, pending-barrier reconciliation and retry |
+| ext4 checkpoint and freeze-crash campaigns | Declared filesystem boundaries, writable forks and recovery |
+| [ReFlex / Verus investigation](https://github.com/ben1009/version-fs/issues/81) | Planned refinement proof for fencing and Generation publication; not yet verified |
+
+The proof investigation complements the existing tests; it does not
+establish full-system verification or replace real-backend qualification.
+
+## Branches and timestamped versions
 
 Two agents can fork the same retained Generation. Each fork starts with the
 same files, Git state, native logs, and artifacts. Their later writes go to
@@ -225,38 +369,47 @@ coordination, where one shared timestamp binds each Generation to its
 corresponding process and database snapshots. See the
 [RFC-001 timestamp design](rfcs/001-version-fs.md#18-global-timestamps-across-process-memory-databases-and-version-fs).
 
+## Trade-offs and limitations
+
+Version FS prioritizes structural sharing, durable publication, and independently
+readable versions over minimum synchronous-write latency. The current 64 KiB
+extent format can amplify small random writes, and durable barriers include
+object-store I/O and a metadata commit. Cold reads incur remote fetch latency.
+Physical garbage collection is deferred beyond v0. A cheap fork is not a
+guarantee of a warm-cache mount or faster I/O than a local disk.
+
+## Current Status & Roadmap
+
+The [MVP implementation plan](docs/mvp-implementation-plan.md) records
+P0–P12 as complete, including the documented privileged Linux and real-S3
+qualification scenarios.
+
+| Area | Status |
+| --- | --- |
+| Immutable object store, persistent map, transactional authority | Implemented |
+| Linux ublk, local dirty overlay, live-root FLUSH/FUA | Implemented; reference ext4 qualification recorded |
+| Checkpoint, fork, promotion, native logs/artifacts, provenance | Implemented within declared capture boundaries |
+| Retention protections and mark-only reports | Implemented; physical deletion deferred |
+| PostgreSQL Metadata Authority adapter | Planned |
+| Native file-tree capture, filename diff, resize/discard | Deferred beyond v0 |
+| Process memory, external database snapshots, Global Timestamp Service | Planned/deferred; not part of the current capture guarantee |
+| Formal verification | Investigation tracked in issue #81 |
+
+Physical object reclamation is deferred; unreferenced objects and some
+metadata records accumulate in v0. See the
+[retention and operator limits](docs/runbooks.md).
+
 ## Design
 
 - [RFC-001: Version FS Architecture](rfcs/001-version-fs.md)
 - [RFC-002: Version FS MVP](rfcs/002-version-fs-mvp.md)
 - [MVP Implementation Plan](docs/mvp-implementation-plan.md)
+- [Storage format v2](docs/storage-format-v2.md)
+- [P12 benchmark and qualification report](docs/p12-benchmarks.md)
 
-RFC-001 defines the architecture and core semantics; RFC-002 proposes the first
-implementation and release criteria. Both are drafts. The implementation plan
-translates RFC-002 into ordered work packages and completion evidence. P0's
-canonical formats, shared golden vectors, and opt-in ublk/ext4 feasibility harness
-are merged. P1 adds a workspace-scoped immutable S3 object layer and deterministic
-tests; its real-S3 test is opt-in and uses a dedicated conformance bucket. P2
-qualifies the MetadataAuthority contract with toy-kv, and P3 provides persistent
-volume roots and native indexes. P4 adds the bounded local block path, verified
-workspace cache, extent readers/diff, and an opt-in single-queue ublk adapter.
-P5 adds backend-neutral control records and authority-backed tests for operation
-replay, branch claims, writer/attachment fencing, retention protections, and
-checkpoint capture admission. P6 adds an SDK barrier coordinator, local recovery
-journal, and a typed S3 bridge for durable live-volume roots. `DirtyVolume`
-remains volatile, while the generic ublk adapter derives FLUSH/FUA capability
-from its supplied block device. Raw ublk FLUSH and native FUA recovery after
-worker loss passed against Amazon S3. Durable ext4 fsync, freeze/thaw, and
-fresh-worker remount passed with local object storage. A privileged harness
-also published a frozen ext4 checkpoint and mounted a writable fork. The CLI
-can serve a kernel device with `volume serve --ublk` when built with the
-`ublk-adapter` feature. GCP qualification verified CLI-managed ext4 remount
-and recovery after SIGKILL during a real ext4 freeze. See the
-[P12 benchmark and qualification report](docs/p12-benchmarks.md). All v0
-implementation milestones and documented functional qualification scenarios
-are complete. Some historical benchmark runs lack an exact reproducible source
-revision; the report records these evidence limitations. See the
-[v0 implementation checklist](docs/mvp-implementation-plan.md).
+RFC-001 defines the architecture and core semantics; RFC-002 defines the
+MVP mechanisms and release criteria. Both are design drafts; use the
+implementation plan and qualification evidence for actual delivery status.
 
 ## Operate the MVP
 
