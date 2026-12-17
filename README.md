@@ -20,8 +20,8 @@ Authority and durable object store must remain available.
 are complete. This is not a claim of production readiness.
 
 [Quick Start](#quick-start) · [Generation Model](#generation-model) ·
-[Architecture](#architecture) · [Durability](#durability-and-recovery) ·
-[Qualification](#qualification-results)
+[Native Streams](#native-durable-streams) · [Architecture](#architecture) ·
+[Durability](#durability-and-recovery) · [Qualification](#qualification-results)
 
 ## Quick Start
 
@@ -182,6 +182,77 @@ boundary. A block cut does not include writes still buffered in the filesystem
 page cache. Process memory and external database snapshots are outside the
 current MVP; the [planned timestamp service](#branches-and-timestamped-versions)
 will coordinate their version bindings.
+
+## Native Durable Streams
+
+Version FS includes a branch-scoped, ordered log primitive for agent events,
+tool I/O, workflow history, and WAL-like records. These logs are not a separate
+sidecar: a Generation can bind the log root alongside the block-volume root,
+named artifacts, and provenance, so workspace state and its recorded history
+can be inspected and restored as one version.
+
+### Stream operations
+
+The SDK's `LogClient` exposes the following lifecycle:
+
+| Operation | API | Semantics |
+| --- | --- | --- |
+| Create | `create_log` | Creates a named log with a fresh `LogId` and a branch-scoped `StreamId`. |
+| Append | `append` | Atomically appends a batch only when `match_seq_num` equals the current tail. |
+| Historical read | `read_historical_log` | Reads verified batches from a retained Generation under bounded read protection, without mounting its volume. |
+| Live read | `poll_live_log` | Polls verified batches from a `LiveLogCursor` and returns the next cursor. |
+| Trim | `trim_log` | Advances the live log's retained start at an exact whole-batch boundary. |
+| Delete | `delete_log` | Deletes the named log from the live branch. |
+
+A `StreamId` binds the branch, log identity, and stream epoch. This prevents a
+stale writer or cursor from silently following a replaced stream.
+
+Each append supplies the expected tail (`match_seq_num`) and a stable
+`append_id`. A successful append returns an `AppendReceipt` with the exact
+half-open sequence range `[start_seq, end_seq)` and committed branch revision.
+Retrying the same append ID with the same payload, attachments, and expected
+position returns the original receipt; reusing it for different content is
+rejected. A stale expected tail is rejected rather than silently reordered.
+
+Live reads are cursor-based polling, not a server-push subscription. A cursor
+binds the exact stream identity and next sequence. The API reports
+`CursorExpired` when trimming has moved the retained start past that cursor,
+and `StreamReplaced` when the branch epoch or named log identity changes.
+Trim is restricted to whole-batch boundaries and advances the live view; it
+does not delete historical segments still reachable by retained Generations,
+forks, or protected readers.
+
+### Durability and versioning
+
+A successful append acknowledges a durable contiguous range on the branch's
+live `logs_root` (`durable_log_range`). That acknowledgement is deliberately
+distinct from publishing a retained Generation. A checkpoint publishes an
+immutable Generation descriptor that binds the volume, native logs, artifacts,
+and provenance under the declared capture mode.
+
+This gives an Agent or Sandbox a single version identifier for both its
+checkpointed disk state and the event history recorded with it. A fork can
+continue independently while the retained Generation preserves the history
+captured at that version.
+
+### Qualification evidence
+
+The [P12 native-log qualification](docs/p12-benchmarks.md#native-logs-and-mark-only-reporting-at-100000-records)
+exercises 100,000 distinct 1 KiB records, checkpoint publication, fork,
+live-log trim, and verification of the retained history and attachment through
+the fork. The report includes Amazon S3 runs with 1,000-record and 100-record
+batches, plus a separate single-record append run. These are qualification
+runs (one run per batch size), not a general throughput claim.
+
+### Scope
+
+This is a native Version FS SDK capability integrated with its Metadata
+Authority, object store, branch lifecycle, and Generation model. It is not
+currently an S2-compatible API or a separately operated, managed high-fan-out
+Stream service. The live API is polling rather than server push, and the
+current contract does not define consumer-group coordination. Workloads that
+need those service-level features or S2 wire compatibility still require
+additional interfaces and scale qualification.
 
 ## Architecture
 
