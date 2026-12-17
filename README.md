@@ -224,11 +224,20 @@ forks, or protected readers.
 
 ### Durability and versioning
 
-A successful append acknowledges a durable contiguous range on the branch's
-live `logs_root` (`durable_log_range`). That acknowledgement is deliberately
-distinct from publishing a retained Generation. A checkpoint publishes an
-immutable Generation descriptor that binds the volume, native logs, artifacts,
-and provenance under the declared capture mode.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c3896ade97c17d6bb0a1f5824c135cb24bb6765dd69d9478e900938e54aa6f18 -->
+
+A successful append acknowledges that a contiguous range was durably committed
+to the branch's live `logs_root` (`durable_log_range`). A replay receipt confirms
+the original append commit. After a rollback, the range may no longer be in
+the branch's current live `logs_root`.
+
+That acknowledgement is distinct from publishing a retained Generation. A
+checkpoint publishes an immutable Generation descriptor that binds the volume,
+native logs, artifacts, and provenance under the declared capture mode.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 This gives an Agent or Sandbox a single version identifier for both its
 checkpointed disk state and the event history recorded with it. A fork can
@@ -344,12 +353,18 @@ operation before admitting new writes; recovery must respect the
 
 ### Acknowledgement levels
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:021db18de0fd0a30bca572b1db64a6b4f3f978a9516146d7a30472b7d0919521 -->
+
 | Operation | Acknowledgement | Meaning |
 | --- | --- | --- |
 | Normal block WRITE | `local_volatile_only` | Accepted locally; dirty data may be lost on worker failure. |
 | FLUSH / FUA | `durable_live_volume` | Durable branch live VolumeRoot; does not publish a Generation. |
-| Native log append | `durable_log_range` | Durable contiguous sequence range on the live branch. |
+| Native log append | `durable_log_range` | Confirms the original append commit of a durable contiguous sequence range. |
 | Checkpoint | `published_generation` | Immutable retained descriptor binding volume, logs, artifacts and provenance under the declared capture mode. |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Durability across worker replacement assumes both durable backends survive.
 A fresh worker can attach the latest live root, or fork a retained Generation
