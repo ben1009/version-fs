@@ -121,7 +121,10 @@ fn run_device_with_queue_initializer<D: BlockDevice + Send + 'static>(
             // The queue thread exited before registration. Join for its error.
             Err(UblkError::InvalidVal)
         };
-        queue.join().map_err(|_| UblkError::InvalidVal)?.and(control)
+        queue
+            .join()
+            .map_err(|_| UblkError::InvalidVal)?
+            .and(control)
     });
     drop(device);
     result.and(ctrl.del_dev())?;
