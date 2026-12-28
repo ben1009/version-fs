@@ -99,7 +99,7 @@ through `.github/actions/setup-rust`, so ordinary jobs share the local toolchain
 Linux is the reference environment for ublk integration and the
 sanitizer jobs.
 
-The ublk binding pins `libublk` `0.4.8`. The `ublk-smoke` feature builds the
+The ublk binding pins `libublk` `0.5.1`. The `ublk-smoke` feature builds the
 disposable RAM-backed prototype. The `ublk-adapter` feature builds the single-queue
 transport used by the durable volume and enabled on the CLI with `--ublk`. See
 the [P12 report](p12-benchmarks.md#privileged-ublk-flush-and-fua-qualification)

@@ -4,30 +4,27 @@
 mod linux {
     use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
     use libublk::io::{BufDescList, UblkDev, UblkQueue};
-    use libublk::{BufDesc, UblkError, UblkFlags, UblkIORes};
-    use std::cell::RefCell;
+    use libublk::{BufDesc, UblkError, UblkFlags};
     use std::io::Write;
-    use std::rc::Rc;
     use std::sync::{Arc, Mutex};
 
     const DEVICE_BYTES: usize = 128 * 1024 * 1024;
 
-    fn serve_queue(qid: u16, device: &UblkDev, storage: Arc<Mutex<Vec<u8>>>) {
-        let buffers = Rc::new(RefCell::new(device.alloc_queue_io_bufs()));
-        let queue = match UblkQueue::new(qid, device)
-            .unwrap()
-            .submit_fetch_commands_unified(BufDescList::Slices(Some(&buffers.borrow())))
-        {
+    fn serve_queue(qid: u16, device: &Arc<UblkDev>, storage: Arc<Mutex<Vec<u8>>>) {
+        let mut buffers = device.alloc_queue_io_bufs();
+        let setup = UblkQueue::new(qid, device)
+            .and_then(|q| q.submit_fetch_commands_unified(BufDescList::Slices(Some(&buffers))));
+        let queue = match setup {
             Ok(queue) => queue,
             Err(error) => {
-                eprintln!("failed to submit ublk fetch commands: {error}");
-                return;
+                eprintln!("failed to start ublk smoke queue: {error}");
+                // run_target would otherwise wait for registration indefinitely.
+                std::process::exit(1);
             }
         };
 
-        queue.wait_and_handle_io(move |queue, tag, _context| {
-            let mut queue_buffers = buffers.borrow_mut();
-            let Some(io_buffer) = queue_buffers.get_mut(tag as usize) else {
+        queue.wait_and_handle_io(|queue, tag, _context| {
+            let Some(io_buffer) = buffers.get_mut(tag as usize) else {
                 eprintln!("driver supplied out-of-range ublk tag {tag}");
                 return;
             };
@@ -90,12 +87,8 @@ mod linux {
         });
     }
 
-    fn complete(queue: &UblkQueue<'_>, tag: u16, buffer: &mut [u8], result: i32) {
-        if let Err(error) = queue.complete_io_cmd_unified(
-            tag,
-            BufDesc::Slice(buffer),
-            Ok(UblkIORes::Result(result)),
-        ) {
+    fn complete(queue: &UblkQueue, tag: u16, buffer: &mut [u8], result: i32) {
+        if let Err(error) = queue.complete_io_cmd_unified(tag, BufDesc::Slice(buffer), result) {
             eprintln!("failed to complete ublk request: {error}");
         }
     }

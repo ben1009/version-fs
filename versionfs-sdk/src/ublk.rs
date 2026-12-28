@@ -1,21 +1,16 @@
 //! Linux ublk adapter for the fixed-capacity volatile block data path.
 
 use crate::volume::{BlockDevice, BlockError, BlockRequest, BlockResponse};
-use libublk::ctrl::UblkCtrlBuilder;
-use libublk::helpers::IoBuf;
+use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
 use libublk::io::{BufDesc, BufDescList, UblkDev, UblkQueue};
-use libublk::{UblkError, UblkFlags, UblkIORes};
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use libublk::{UblkError, UblkFlags};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use versionfs_core::format::LOGICAL_SECTOR_BYTES;
 
 const KERNEL_SECTOR_BYTES: u64 = 512;
 const UBLK_IO_F_FUA: u32 = 1 << 13;
-type QueueInitializer =
-    for<'device> fn(u16, &'device UblkDev) -> Result<UblkQueue<'device>, UblkError>;
+type QueueInitializer = fn(u16, &Arc<UblkDev>) -> Result<UblkQueue, UblkError>;
 
 /// Serves one fixed-size, single-queue ublk device.
 ///
@@ -59,17 +54,9 @@ fn run_device_with_queue_initializer<D: BlockDevice + Send + 'static>(
         .depth(32)
         .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
         .build()?;
-    let queue_volume = Arc::clone(&volume);
-    let shutdown = Mutex::new(shutdown);
-    let (queue_error_sender, queue_error_receiver) = mpsc::channel();
-    let queue_error_receiver = Mutex::new(queue_error_receiver);
-    let control_failed = Arc::new(AtomicBool::new(false));
-    let control_failed_flag = Arc::clone(&control_failed);
-    let queue_start_error = Arc::new(Mutex::new(None));
-    let queue_start_error_for_thread = Arc::clone(&queue_start_error);
-
-    let run_result = ctrl.run_target(
-        move |device| {
+    let device = Arc::new(UblkDev::new(
+        ctrl.get_name(),
+        |device| {
             device.set_default_params(capacity_bytes);
             device.tgt.params.basic.logical_bs_shift = 12;
             device.tgt.params.basic.physical_bs_shift = 12;
@@ -78,160 +65,111 @@ fn run_device_with_queue_initializer<D: BlockDevice + Send + 'static>(
             if supports_fua {
                 device.tgt.params.basic.attrs |= libublk::sys::UBLK_ATTR_FUA;
             }
-            Ok::<(), UblkError>(())
+            Ok(())
         },
-        move |queue_id, device| {
-            serve_queue(
-                queue_id,
-                device,
-                Arc::clone(&queue_volume),
-                queue_error_sender.clone(),
-                Arc::clone(&queue_start_error_for_thread),
-                initialize_queue,
-            );
-        },
-        move |device_control| {
-            ready(device_control.dev_info().dev_id);
-            let mut failed = false;
-            loop {
-                match queue_error_receiver
-                    .lock()
-                    .map(|receiver| receiver.try_recv())
-                {
-                    Ok(Ok(())) => {
-                        eprintln!("ublk queue failed; stopping the device");
-                        failed = true;
-                        break;
-                    }
-                    Ok(Err(mpsc::TryRecvError::Empty)) => {}
-                    Ok(Err(mpsc::TryRecvError::Disconnected)) | Err(_) => {
-                        eprintln!("ublk queue stopped unexpectedly");
-                        failed = true;
-                        break;
-                    }
-                }
+        &ctrl,
+    )?);
 
-                let shutdown_result = shutdown
-                    .lock()
-                    .map(|receiver| receiver.recv_timeout(Duration::from_millis(100)));
-                match shutdown_result {
-                    Ok(Ok(())) => break,
-                    Ok(Err(mpsc::RecvTimeoutError::Timeout)) => {}
-                    Ok(Err(mpsc::RecvTimeoutError::Disconnected)) | Err(_) => {
-                        eprintln!("ublk shutdown channel closed unexpectedly");
-                        failed = true;
-                        break;
-                    }
-                }
-            }
-
-            if let Err(error) = device_control.kill_dev() {
-                eprintln!("failed to stop ublk device: {error}");
-                failed = true;
-            }
-            if failed {
-                control_failed_flag.store(true, Ordering::Release);
-            }
+    // run_target waits for registration even if its queue callback exits early.
+    // In 0.5 that handshake is private. Only enter start_dev after our single
+    // queue has successfully registered its buffers and queued every fetch.
+    let result = coordinate_single_queue(
+        &shutdown,
+        |registered, errors| {
+            let tid = UblkCtrl::init_queue_thread();
+            ctrl.set_thread_affinity(0, tid);
+            ctrl.configure_queue(&device, 0, tid)?;
+            let mut buffers = device.alloc_queue_io_bufs();
+            let queue = initialize_queue(0, &device)?
+                .submit_fetch_commands_unified(BufDescList::Slices(Some(&buffers)))?;
+            registered.send(()).map_err(|_| UblkError::InvalidVal)?;
+            drop(registered);
+            queue.wait_and_handle_io(|queue, tag, _context| {
+                let Some(io_buffer) = buffers.get_mut(tag as usize) else {
+                    eprintln!("ublk returned out-of-range request tag {tag}");
+                    let _ = errors.send(());
+                    return;
+                };
+                let buffer = io_buffer.as_mut_slice();
+                let request = queue.get_iod(tag);
+                let operation = request.op_flags & 0xff;
+                let has_fua = request.op_flags & UBLK_IO_F_FUA != 0;
+                let result = dispatch_request(
+                    &volume,
+                    operation,
+                    has_fua,
+                    request.start_sector,
+                    request.nr_sectors,
+                    buffer,
+                );
+                complete(queue, tag, buffer, result, &errors);
+            });
+            drop(errors);
+            Ok(())
         },
+        || ctrl.start_dev(&device).map(|()| ctrl.dev_info().dev_id),
+        ready,
+        || ctrl.kill_dev(),
     );
-
-    if let Some(error) = queue_start_error
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-    {
-        ctrl.del_dev()?;
-        return Err(error);
-    }
-    run_result?;
-
-    ctrl.del_dev()?;
-    if control_failed.load(Ordering::Acquire) {
-        return Err(UblkError::InvalidVal);
-    }
+    drop(device);
+    result.and(ctrl.del_dev())?;
     Ok(0)
 }
 
-fn serve_queue<D: BlockDevice + Send + 'static>(
-    queue_id: u16,
-    device: &UblkDev,
-    volume: Arc<Mutex<D>>,
-    queue_errors: mpsc::Sender<()>,
-    queue_start_error: Arc<Mutex<Option<UblkError>>>,
-    initialize_queue: QueueInitializer,
-) {
-    let setup = prepare_queue_buffers(device.alloc_queue_io_bufs()).and_then(|buffers| {
-        let buffers = Rc::new(RefCell::new(buffers));
-        let queue = initialize_queue(queue_id, device)?
-            .submit_fetch_commands_unified(BufDescList::Slices(Some(&buffers.borrow())))?;
-        Ok((queue, buffers))
-    });
-    let (queue, buffers) = match setup {
-        Ok(queue) => queue,
-        Err(error) => {
-            eprintln!("failed to start ublk queue: {error}");
-            *queue_start_error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
-            // libublk 0.4.8 waits for buffer registration before running the
-            // control callback. Its only public registration-failure signal is
-            // the mlock flag; use it to abort that wait, then return the actual
-            // setup error saved above instead of the internal EPERM sentinel.
-            device.notify_buffer_registration_complete(true);
-            let _ = queue_errors.send(());
-            return;
-        }
-    };
+fn coordinate_single_queue(
+    shutdown: &mpsc::Receiver<()>,
+    run_queue: impl FnOnce(mpsc::Sender<()>, mpsc::Sender<()>) -> Result<(), UblkError> + Send,
+    start_dev: impl FnOnce() -> Result<u32, UblkError>,
+    ready: impl FnOnce(u32),
+    kill_dev: impl FnOnce() -> Result<(), UblkError>,
+) -> Result<(), UblkError> {
+    let (registered, startup) = mpsc::channel();
+    let (errors, failures) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let queue = scope.spawn(|| run_queue(registered, errors));
 
-    let callback_queue_errors = queue_errors.clone();
-    queue.wait_and_handle_io(move |queue, tag, _context| {
-        let mut queue_buffers = buffers.borrow_mut();
-        let Some(io_buffer) = queue_buffers.get_mut(tag as usize) else {
-            eprintln!("ublk returned out-of-range request tag {tag}");
-            let _ = callback_queue_errors.send(());
-            return;
+        let control = if startup.recv().is_ok() {
+            let started = start_dev().and_then(|dev_id| {
+                ready(dev_id);
+                wait_for_shutdown(shutdown, &failures)
+            });
+            // Stop before joining so pending fetches wake even on start failure.
+            let stopped = kill_dev();
+            started.and(stopped)
+        } else {
+            // The queue thread exited before registration. Join for its error.
+            Err(UblkError::InvalidVal)
         };
-        let buffer = io_buffer.as_mut_slice();
-        let request = queue.get_iod(tag);
-        let operation = request.op_flags & 0xff;
-        let has_fua = request.op_flags & UBLK_IO_F_FUA != 0;
-        let result = dispatch_request(
-            &volume,
-            operation,
-            has_fua,
-            request.start_sector,
-            request.nr_sectors,
-            buffer,
-        );
-        complete(queue, tag, buffer, result, &callback_queue_errors);
-    });
-
-    // The ublk library returns from this loop when its io_uring wait fails or
-    // the device queue stops. Notify the control loop so an unexpected exit
-    // cannot leave `run_device` waiting indefinitely for explicit shutdown.
-    let _ = queue_errors.send(());
+        queue
+            .join()
+            .map_err(|_| UblkError::InvalidVal)?
+            .and(control)
+    })
 }
 
-fn prepare_queue_buffers(mut buffers: Vec<IoBuf<u8>>) -> Result<Vec<IoBuf<u8>>, UblkError> {
-    if buffers.iter().any(|buffer| buffer.as_ptr().is_null()) {
-        // libublk 0.4.8 silently skips null buffers during registration and its
-        // IoBuf destructor unconditionally deallocates the pointer. Discard
-        // those failed allocations without running that destructor.
-        for buffer in buffers {
-            if buffer.as_ptr().is_null() {
-                std::mem::forget(buffer);
-            }
+fn wait_for_shutdown(
+    shutdown: &mpsc::Receiver<()>,
+    failures: &mpsc::Receiver<()>,
+) -> Result<(), UblkError> {
+    wait_for_shutdown_with_poll(shutdown, failures, Duration::from_millis(100))
+}
+
+fn wait_for_shutdown_with_poll(
+    shutdown: &mpsc::Receiver<()>,
+    failures: &mpsc::Receiver<()>,
+    poll_interval: Duration,
+) -> Result<(), UblkError> {
+    loop {
+        // A disconnected sender means wait_and_handle_io exited unexpectedly.
+        if !matches!(failures.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            return Err(UblkError::InvalidVal);
         }
-        return Err(UblkError::OtherError(-libc::ENOMEM));
+        match shutdown.recv_timeout(poll_interval) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(UblkError::InvalidVal),
+        }
     }
-
-    // IoBuf allocations are uninitialized. Initialize their complete storage
-    // before any request handler creates a slice, including for partial I/O.
-    for buffer in &mut buffers {
-        buffer.zero_buf();
-    }
-
-    Ok(buffers)
 }
 
 fn dispatch_request<D: BlockDevice>(
@@ -321,15 +259,13 @@ fn error_to_errno(error: BlockError) -> i32 {
 }
 
 fn complete(
-    queue: &UblkQueue<'_>,
+    queue: &UblkQueue,
     tag: u16,
     buffer: &mut [u8],
     result: i32,
     queue_errors: &mpsc::Sender<()>,
 ) {
-    if let Err(error) =
-        queue.complete_io_cmd_unified(tag, BufDesc::Slice(buffer), Ok(UblkIORes::Result(result)))
-    {
+    if let Err(error) = queue.complete_io_cmd_unified(tag, BufDesc::Slice(buffer), result) {
         eprintln!("failed to complete ublk request: {error}");
         let _ = queue_errors.send(());
     }
@@ -364,53 +300,182 @@ mod tests {
     }
 
     #[test]
-    fn queue_buffer_preparation_zeroes_and_preserves_buffers() {
-        let mut buffers = vec![IoBuf::<u8>::new(4096), IoBuf::<u8>::new(8192)];
-        for buffer in &mut buffers {
-            // Initialize storage before using a safe slice to seed test bytes.
-            buffer.zero_buf();
-            buffer.as_mut_slice().fill(0xA5);
-        }
-        let pointers: Vec<_> = buffers.iter().map(IoBuf::as_ptr).collect();
+    fn single_queue_lifecycle_starts_notifies_ready_and_kills_on_shutdown() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-        let checked = prepare_queue_buffers(buffers).unwrap();
+        let (stop, shutdown) = mpsc::channel();
+        let (killed_tx, killed_rx) = mpsc::channel();
+        let ready_id = AtomicU32::new(u32::MAX);
+        let killed = AtomicBool::new(false);
 
-        assert_eq!(checked.len(), 2);
-        assert_eq!(checked[0].len(), 4096);
-        assert_eq!(checked[1].len(), 8192);
-        assert_eq!(
-            checked.iter().map(IoBuf::as_ptr).collect::<Vec<_>>(),
-            pointers
+        let result = coordinate_single_queue(
+            &shutdown,
+            move |registered, errors| {
+                registered.send(()).unwrap();
+                drop(registered);
+                killed_rx.recv().unwrap();
+                drop(errors);
+                Ok(())
+            },
+            || Ok(7),
+            |dev_id| {
+                ready_id.store(dev_id, Ordering::Release);
+                stop.send(()).unwrap();
+            },
+            || {
+                killed.store(true, Ordering::Release);
+                killed_tx.send(()).unwrap();
+                Ok(())
+            },
         );
-        assert!(
-            checked
-                .iter()
-                .all(|buffer| buffer.as_slice().iter().all(|byte| *byte == 0))
-        );
+
+        assert!(result.is_ok());
+        assert_eq!(ready_id.load(Ordering::Acquire), 7);
+        assert!(killed.load(Ordering::Acquire));
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
-    fn failpoint_queue_buffer_allocation_failure_returns_enomem() {
-        // A 4 EiB layout is valid but exceeds even five-level x86-64 userspace
-        // addressing. Sanitizer runs skip failpoint_ tests because their
-        // allocators abort on this oversized request instead of returning null.
-        let failed_size = 1_usize << 62;
-        assert!(std::alloc::Layout::from_size_align(failed_size, 4096).is_ok());
-        let failed = IoBuf::<u8>::new(failed_size);
-        assert!(failed.as_ptr().is_null());
-        let buffers = vec![IoBuf::<u8>::new(4096), failed, IoBuf::<u8>::new(8192)];
+    fn single_queue_lifecycle_propagates_queue_setup_error_without_starting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_stop, shutdown) = mpsc::channel();
+        let started = AtomicBool::new(false);
+        let readied = AtomicBool::new(false);
+        let killed = AtomicBool::new(false);
+
+        let result = coordinate_single_queue(
+            &shutdown,
+            |registered, errors| {
+                drop(registered);
+                drop(errors);
+                Err(UblkError::OtherError(-libc::ENOMEM))
+            },
+            || {
+                started.store(true, Ordering::Release);
+                Ok(7)
+            },
+            |_| readied.store(true, Ordering::Release),
+            || {
+                killed.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
 
         assert!(matches!(
-            prepare_queue_buffers(buffers),
+            result,
             Err(UblkError::OtherError(error)) if error == -libc::ENOMEM
         ));
+        assert!(!started.load(Ordering::Acquire));
+        assert!(!readied.load(Ordering::Acquire));
+        assert!(!killed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn single_queue_lifecycle_kills_device_when_start_fails() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_stop, shutdown) = mpsc::channel();
+        let (killed_tx, killed_rx) = mpsc::channel();
+        let readied = AtomicBool::new(false);
+        let killed = AtomicBool::new(false);
+
+        let result = coordinate_single_queue(
+            &shutdown,
+            move |registered, errors| {
+                registered.send(()).unwrap();
+                drop(registered);
+                killed_rx.recv().unwrap();
+                drop(errors);
+                Ok(())
+            },
+            || Err(UblkError::OtherError(-libc::EIO)),
+            |_| readied.store(true, Ordering::Release),
+            || {
+                killed.store(true, Ordering::Release);
+                killed_tx.send(()).unwrap();
+                Ok(())
+            },
+        );
+
+        assert!(matches!(
+            result,
+            Err(UblkError::OtherError(error)) if error == -libc::EIO
+        ));
+        assert!(!readied.load(Ordering::Acquire));
+        assert!(killed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn single_queue_lifecycle_stops_when_queue_exits_unexpectedly() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_stop, shutdown) = mpsc::channel();
+        let killed = AtomicBool::new(false);
+
+        let result = coordinate_single_queue(
+            &shutdown,
+            |registered, errors| {
+                registered.send(()).unwrap();
+                drop(registered);
+                drop(errors);
+                Ok(())
+            },
+            || Ok(11),
+            |dev_id| assert_eq!(dev_id, 11),
+            || {
+                killed.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+
+        assert!(matches!(result, Err(UblkError::InvalidVal)));
+        assert!(killed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn wait_for_shutdown_retries_after_timeout_until_shutdown_arrives() {
+        let (stop, shutdown) = mpsc::channel();
+        let (_errors, failures) = mpsc::channel();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                stop.send(()).unwrap();
+            });
+            assert!(
+                wait_for_shutdown_with_poll(&shutdown, &failures, Duration::from_millis(5)).is_ok()
+            );
+        });
+    }
+
+    #[test]
+    fn queue_failure_or_exit_is_not_a_clean_shutdown() {
+        let (stop, shutdown) = mpsc::channel();
+        let (errors, failures) = mpsc::channel();
+        stop.send(()).unwrap();
+        errors.send(()).unwrap();
+        assert!(wait_for_shutdown(&shutdown, &failures).is_err());
+        drop(errors);
+        assert!(wait_for_shutdown(&shutdown, &failures).is_err());
+    }
+
+    #[test]
+    fn explicit_shutdown_requires_a_live_queue() {
+        let (stop, shutdown) = mpsc::channel();
+        let (_errors, failures) = mpsc::channel();
+        stop.send(()).unwrap();
+        assert!(wait_for_shutdown(&shutdown, &failures).is_ok());
+        drop(stop);
+        assert!(wait_for_shutdown(&shutdown, &failures).is_err());
     }
 
     #[test]
     #[ignore = "requires privileged Linux with /dev/ublk-control"]
     fn ublk_queue_setup_failure_returns_without_waiting_for_registration() {
-        fn fail_queue_setup(_queue_id: u16, _device: &UblkDev) -> Result<UblkQueue<'_>, UblkError> {
+        fn fail_queue_setup(
+            _queue_id: u16,
+            _device: &Arc<UblkDev>,
+        ) -> Result<UblkQueue, UblkError> {
             Err(UblkError::OtherError(-libc::ENOMEM))
         }
 
