@@ -14,6 +14,8 @@ immutable version. A new worker can inspect the recorded evidence or fork
 the workspace and continue with ordinary Linux tools, without copying the
 entire disk.
 
+**License:** [PolyForm Noncommercial 1.0.0](LICENSE) · [Commercial licensing](#license)
+
 **Status:** v0 MVP implementation and documented functional qualification
 are complete. This is not a claim of production readiness.
 
@@ -560,3 +562,10 @@ The repository pins the same Rust toolchain and development tools as
 [toy-kv-engine](https://github.com/ben1009/toy-kv-engine). See the
 [development guide](docs/development.md) for CI, sanitizer commands, tool versions,
 and the changes made while porting them.
+
+## License
+
+Version FS is source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE).
+You may use, modify, and redistribute it for purposes permitted by the license.
+For commercial use outside those permissions, contact the author to obtain a
+separate written license.
