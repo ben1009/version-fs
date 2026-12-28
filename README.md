@@ -455,6 +455,30 @@ coordination, where one shared timestamp binds each Generation to its
 corresponding process and database snapshots. See the
 [RFC-001 timestamp design](rfcs/001-version-fs.md#18-global-timestamps-across-process-memory-databases-and-version-fs).
 
+### Runtime snapshots with Firecracker (planned)
+
+A fresh worker can mount a fork of G1 and start a new process today. To
+continue an existing process, the worker also needs the execution state that
+matches G1. [Tensorlake](https://docs.tensorlake.ai/sandboxes/snapshots)
+illustrates this distinction with filesystem snapshots for cold starts and
+memory snapshots for warm restores.
+
+For example, a sandbox coordinator could pause a
+[Firecracker microVM](https://github.com/firecracker-microvm/firecracker/blob/main/docs/snapshotting/snapshot-support.md)
+and coordinate outstanding I/O so the guest memory, VM state, and backing
+volume represent the same point in time. It could store the memory image and
+VM state file as named artifacts in G1 alongside the volume root and log
+positions. Version FS would protect the artifact bytes under G1's integrity
+and retention rules. The runtime would check compatibility and restore the VM.
+
+If another agent edits `scene.json` and advances main to G2, restore the
+paused renderer on a writable fork of G1. Its in-memory scene still matches
+its files, and an autosave cannot overwrite G2. To render the edited scene,
+start a fresh process on G2.
+
+Version FS v0 supports named artifacts. Coordinated VM capture and restore
+remain [planned work](rfcs/001-version-fs.md#185-tensorlake-as-the-process-memory-reference).
+
 ## Trade-offs and limitations
 
 Version FS prioritizes structural sharing, durable publication, and independently
