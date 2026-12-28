@@ -73,10 +73,9 @@ fn run_device_with_queue_initializer<D: BlockDevice + Send + 'static>(
     // run_target waits for registration even if its queue callback exits early.
     // In 0.5 that handshake is private. Only enter start_dev after our single
     // queue has successfully registered its buffers and queued every fetch.
-    let (registered, startup) = mpsc::channel();
-    let (errors, failures) = mpsc::channel();
-    let result = std::thread::scope(|scope| {
-        let queue = scope.spawn(|| {
+    let result = coordinate_single_queue(
+        &shutdown,
+        |registered, errors| {
             let tid = UblkCtrl::init_queue_thread();
             ctrl.set_thread_affinity(0, tid);
             ctrl.configure_queue(&device, 0, tid)?;
@@ -107,15 +106,35 @@ fn run_device_with_queue_initializer<D: BlockDevice + Send + 'static>(
             });
             drop(errors);
             Ok(())
-        });
+        },
+        || ctrl.start_dev(&device).map(|()| ctrl.dev_info().dev_id),
+        ready,
+        || ctrl.kill_dev(),
+    );
+    drop(device);
+    result.and(ctrl.del_dev())?;
+    Ok(0)
+}
+
+fn coordinate_single_queue(
+    shutdown: &mpsc::Receiver<()>,
+    run_queue: impl FnOnce(mpsc::Sender<()>, mpsc::Sender<()>) -> Result<(), UblkError> + Send,
+    start_dev: impl FnOnce() -> Result<u32, UblkError>,
+    ready: impl FnOnce(u32),
+    kill_dev: impl FnOnce() -> Result<(), UblkError>,
+) -> Result<(), UblkError> {
+    let (registered, startup) = mpsc::channel();
+    let (errors, failures) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let queue = scope.spawn(|| run_queue(registered, errors));
 
         let control = if startup.recv().is_ok() {
-            let started = ctrl.start_dev(&device).and_then(|()| {
-                ready(ctrl.dev_info().dev_id);
-                wait_for_shutdown(&shutdown, &failures)
+            let started = start_dev().and_then(|dev_id| {
+                ready(dev_id);
+                wait_for_shutdown(shutdown, &failures)
             });
             // Stop before joining so pending fetches wake even on start failure.
-            let stopped = ctrl.kill_dev();
+            let stopped = kill_dev();
             started.and(stopped)
         } else {
             // The queue thread exited before registration. Join for its error.
@@ -125,22 +144,27 @@ fn run_device_with_queue_initializer<D: BlockDevice + Send + 'static>(
             .join()
             .map_err(|_| UblkError::InvalidVal)?
             .and(control)
-    });
-    drop(device);
-    result.and(ctrl.del_dev())?;
-    Ok(0)
+    })
 }
 
 fn wait_for_shutdown(
     shutdown: &mpsc::Receiver<()>,
     failures: &mpsc::Receiver<()>,
 ) -> Result<(), UblkError> {
+    wait_for_shutdown_with_poll(shutdown, failures, Duration::from_millis(100))
+}
+
+fn wait_for_shutdown_with_poll(
+    shutdown: &mpsc::Receiver<()>,
+    failures: &mpsc::Receiver<()>,
+    poll_interval: Duration,
+) -> Result<(), UblkError> {
     loop {
         // A disconnected sender means wait_and_handle_io exited unexpectedly.
         if !matches!(failures.try_recv(), Err(mpsc::TryRecvError::Empty)) {
             return Err(UblkError::InvalidVal);
         }
-        match shutdown.recv_timeout(Duration::from_millis(100)) {
+        match shutdown.recv_timeout(poll_interval) {
             Ok(()) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(UblkError::InvalidVal),
@@ -273,6 +297,155 @@ mod tests {
             self.0.insert(id, bytes);
             Ok(())
         }
+    }
+
+    #[test]
+    fn single_queue_lifecycle_starts_notifies_ready_and_kills_on_shutdown() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        let (stop, shutdown) = mpsc::channel();
+        let (killed_tx, killed_rx) = mpsc::channel();
+        let ready_id = AtomicU32::new(u32::MAX);
+        let killed = AtomicBool::new(false);
+
+        let result = coordinate_single_queue(
+            &shutdown,
+            move |registered, errors| {
+                registered.send(()).unwrap();
+                drop(registered);
+                killed_rx.recv().unwrap();
+                drop(errors);
+                Ok(())
+            },
+            || Ok(7),
+            |dev_id| {
+                ready_id.store(dev_id, Ordering::Release);
+                stop.send(()).unwrap();
+            },
+            || {
+                killed.store(true, Ordering::Release);
+                killed_tx.send(()).unwrap();
+                Ok(())
+            },
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(ready_id.load(Ordering::Acquire), 7);
+        assert!(killed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn single_queue_lifecycle_propagates_queue_setup_error_without_starting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_stop, shutdown) = mpsc::channel();
+        let started = AtomicBool::new(false);
+        let readied = AtomicBool::new(false);
+        let killed = AtomicBool::new(false);
+
+        let result = coordinate_single_queue(
+            &shutdown,
+            |registered, errors| {
+                drop(registered);
+                drop(errors);
+                Err(UblkError::OtherError(-libc::ENOMEM))
+            },
+            || {
+                started.store(true, Ordering::Release);
+                Ok(7)
+            },
+            |_| readied.store(true, Ordering::Release),
+            || {
+                killed.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+
+        assert!(matches!(
+            result,
+            Err(UblkError::OtherError(error)) if error == -libc::ENOMEM
+        ));
+        assert!(!started.load(Ordering::Acquire));
+        assert!(!readied.load(Ordering::Acquire));
+        assert!(!killed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn single_queue_lifecycle_kills_device_when_start_fails() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_stop, shutdown) = mpsc::channel();
+        let (killed_tx, killed_rx) = mpsc::channel();
+        let readied = AtomicBool::new(false);
+        let killed = AtomicBool::new(false);
+
+        let result = coordinate_single_queue(
+            &shutdown,
+            move |registered, errors| {
+                registered.send(()).unwrap();
+                drop(registered);
+                killed_rx.recv().unwrap();
+                drop(errors);
+                Ok(())
+            },
+            || Err(UblkError::OtherError(-libc::EIO)),
+            |_| readied.store(true, Ordering::Release),
+            || {
+                killed.store(true, Ordering::Release);
+                killed_tx.send(()).unwrap();
+                Ok(())
+            },
+        );
+
+        assert!(matches!(
+            result,
+            Err(UblkError::OtherError(error)) if error == -libc::EIO
+        ));
+        assert!(!readied.load(Ordering::Acquire));
+        assert!(killed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn single_queue_lifecycle_stops_when_queue_exits_unexpectedly() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_stop, shutdown) = mpsc::channel();
+        let killed = AtomicBool::new(false);
+
+        let result = coordinate_single_queue(
+            &shutdown,
+            |registered, errors| {
+                registered.send(()).unwrap();
+                drop(registered);
+                drop(errors);
+                Ok(())
+            },
+            || Ok(11),
+            |dev_id| assert_eq!(dev_id, 11),
+            || {
+                killed.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+
+        assert!(matches!(result, Err(UblkError::InvalidVal)));
+        assert!(killed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn wait_for_shutdown_retries_after_timeout_until_shutdown_arrives() {
+        let (stop, shutdown) = mpsc::channel();
+        let (_errors, failures) = mpsc::channel();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                stop.send(()).unwrap();
+            });
+            assert!(
+                wait_for_shutdown_with_poll(&shutdown, &failures, Duration::from_millis(5)).is_ok()
+            );
+        });
     }
 
     #[test]
