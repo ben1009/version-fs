@@ -5,7 +5,7 @@
 
 **Versioned block storage for AI agents and automated workloads, built in Rust.**
 
-Checkpoint a workspace, fork independent writable branches, and resume on a
+Checkpoint a workspace, fork independent writable branches, and start work on a
 fresh Linux worker without copying the entire disk. Use ordinary filesystems,
 editors, shells, build tools, and Git through a standard block device.
 
@@ -20,6 +20,7 @@ Authority and durable object store must remain available.
 are complete. This is not a claim of production readiness.
 
 [Quick Start](#quick-start) · [Generation Model](#generation-model) ·
+[Runtime Snapshots](#runtime-snapshots-with-firecracker-planned) ·
 [Native Streams](#native-durable-streams) · [Architecture](#architecture) ·
 [Durability](#durability-and-recovery) · [Qualification](#qualification-results)
 
@@ -63,19 +64,18 @@ of storage, with the evidence produced by each attempt attached to its version.
 | Sandbox or VM snapshots | Restore an execution environment; some also preserve process memory | A separate storage lifecycle: attach the retained state to a fresh Linux worker, without requiring the original sandbox or its runtime snapshot format. |
 | Object storage | Durable, scalable object persistence | A mountable, writable block device, ordered logs, versioned indexes, and atomic publication of workspace state. |
 
-These approaches are complementary. Version FS does not replace Git's
+Sandbox platforms such as [Daytona](https://www.daytona.io/docs/en/scale/)
+and [Modal](https://modal.com/docs/guide/sandbox-persistence) offer their own
+snapshot mechanisms. Version FS does not replace Git's
 source-level merge semantics or a runtime's process-memory snapshot facility.
 
 ## Generation Model
 
-### A resumable workspace is also an inspectable version
+### Inspect a workspace by Generation ID
 
-Forking alone is not the differentiator. Sandbox and VM platforms already
-offer snapshot and fork mechanisms (for example,
-[Daytona](https://www.daytona.io/docs/en/scale/) and
-[Modal](https://modal.com/docs/guide/sandbox-persistence)).
-Version FS focuses on the meaning of a retained storage version: the same
-Generation ID identifies both the saved workspace and its recorded evidence.
+A single Generation ID identifies both the saved workspace and its recorded
+evidence. This makes it possible to inspect the inputs and outputs of an
+attempt after its worker is gone.
 
 ```mermaid
 flowchart TD
@@ -173,7 +173,7 @@ flowchart TD
     B --> GB["GB · files + logs + artifacts"]
     C --> GC["GC · files + logs + artifacts"]
     GB --> WIN["Promote selected Generation"]
-    WIN --> NEXT["Resume on a fresh worker"]
+    WIN --> NEXT["Attach on a fresh worker"]
 ```
 
 The CLI currently supports block-cut checkpoints. Filesystem-consistent
@@ -182,6 +182,77 @@ boundary. A block cut does not include writes still buffered in the filesystem
 page cache. Process memory and external database snapshots are outside the
 current MVP; the [planned timestamp service](#branches-and-timestamped-versions)
 will coordinate their version bindings.
+
+## Branches and timestamped versions
+
+A Generation lets a new worker pick up the files, logs, and artifacts of an
+earlier attempt. Continuing a running process also requires its execution
+state. [Tensorlake](https://docs.tensorlake.ai/sandboxes/snapshots) illustrates
+this distinction with filesystem and memory snapshots.
+
+### Runtime snapshots with Firecracker (planned)
+
+In this design, [Firecracker](https://github.com/firecracker-microvm/firecracker/blob/main/docs/snapshotting/snapshot-support.md)
+captures guest memory and VM state. Version FS stores both files as named
+artifacts alongside the matching workspace. Solid arrows show the storage
+path available in v0. Dashed arrows show the proposed runtime integration.
+
+```mermaid
+flowchart TD
+    S["Agent sandbox"] -.-> F["Firecracker"]
+    S --> V["Version FS"]
+    F -.-> M["Guest memory image"]
+    F -.-> D["VM state file"]
+    M -.-> A["Named artifacts"]
+    D -.-> A
+    V --> A
+    V --> R["Volume root"]
+    V --> L["Ordered logs"]
+    A --> G["Generation G1"]
+    R --> G
+    L --> G
+```
+
+The sandbox coordinator must pause the VM and coordinate outstanding I/O
+so the snapshot and backing volume reflect the same instant. Version FS
+protects the artifact bytes under the Generation's integrity and retention
+rules. The runtime checks compatibility and restores the VM.
+
+Suppose a renderer loads `scene.json` at G1. While it is paused, another
+agent edits the scene and advances `main` to G2.
+
+| Goal | Workspace | Execution |
+| --- | --- | --- |
+| Render the edited scene (v0) | Writable fork of G2 | Start a new process that reads the updated file. |
+| Continue the original render (planned) | Writable fork of G1 | Restore G1's memory and VM state. Autosaves stay on the fork. |
+
+### Coordinating external snapshots (planned)
+
+If the application also uses an external database, its snapshot must agree
+with the runtime and workspace. The proposed Global Timestamp Service would
+bind each branch's Generation, runtime snapshot, and optional database
+snapshot at a shared logical timestamp. Each participant remains responsible
+for capturing and restoring its own state.
+
+```mermaid
+flowchart TD
+    BASE["Shared Generation G0<br/>Files, Git state, logs, and artifacts"]
+    BASE -->|"Fork using existing roots"| A["Agent A<br/>Writable branch A"]
+    BASE -->|"Fork using existing roots"| B["Agent B<br/>Writable branch B"]
+    A -->|"Checkpoint"| GA["Generation GA<br/>Agent A results and logs"]
+    B -->|"Checkpoint"| GB["Generation GB<br/>Agent B results and logs"]
+    GTS["Global Timestamp Service · planned"]
+    GTS -. "T1" .-> CA["Coordinated version at T1"]
+    GTS -. "T2" .-> CB["Coordinated version at T2"]
+    CA -. "Binds" .-> GA
+    CB -. "Binds" .-> GB
+    CA -.-> SA["A process and database snapshots"]
+    CB -.-> SB["B process and database snapshots"]
+```
+
+See [RFC-001 §18](rfcs/001-version-fs.md#18-global-timestamps-across-process-memory-databases-and-version-fs)
+for the coordination protocol and [§18.5](rfcs/001-version-fs.md#185-tensorlake-as-the-process-memory-reference)
+for the Tensorlake reference model.
 
 ## Native Durable Streams
 
@@ -427,33 +498,6 @@ and scale qualification results, not comparative performance leadership.
 
 The proof investigation complements the existing tests; it does not
 establish full-system verification or replace real-backend qualification.
-
-## Branches and timestamped versions
-
-Two agents can fork the same retained Generation. Each fork starts with the
-same files, Git state, native logs, and artifacts. Their later writes go to
-separate branches, and unchanged data stays shared.
-
-```mermaid
-flowchart TD
-    BASE["Shared Generation G0<br/>Files, Git state, logs, and artifacts"]
-    BASE -->|"Fork using existing roots"| A["Agent A<br/>Writable branch A"]
-    BASE -->|"Fork using existing roots"| B["Agent B<br/>Writable branch B"]
-    A -->|"Checkpoint"| GA["Generation GA<br/>Agent A results and logs"]
-    B -->|"Checkpoint"| GB["Generation GB<br/>Agent B results and logs"]
-    GTS["Global Timestamp Service · planned"]
-    GTS -. "T1" .-> CA["Coordinated version at T1"]
-    GTS -. "T2" .-> CB["Coordinated version at T2"]
-    CA -. "Binds" .-> GA
-    CB -. "Binds" .-> GB
-    CA -.-> SA["A process and database snapshots"]
-    CB -.-> SB["B process and database snapshots"]
-```
-
-Solid lines show v0 forking and checkpointing. Dashed lines show planned
-coordination, where one shared timestamp binds each Generation to its
-corresponding process and database snapshots. See the
-[RFC-001 timestamp design](rfcs/001-version-fs.md#18-global-timestamps-across-process-memory-databases-and-version-fs).
 
 ## Trade-offs and limitations
 
