@@ -3,18 +3,16 @@
 [![Test](https://github.com/ben1009/version-fs/actions/workflows/test.yml/badge.svg)](https://github.com/ben1009/version-fs/actions/workflows/test.yml)
 [![codecov](https://codecov.io/gh/ben1009/version-fs/graph/badge.svg)](https://codecov.io/gh/ben1009/version-fs)
 
-**Versioned block storage for AI agents and automated workloads, built in Rust.**
+**Versioned storage for AI agents and automated workloads, built in Rust.**
 
-Checkpoint a workspace, fork independent writable branches, and start work on a
-fresh Linux worker without copying the entire disk. Use ordinary filesystems,
-editors, shells, build tools, and Git through a standard block device.
+If a worker disappears halfway through a task, what should another worker
+be able to recover from the last checkpoint?
 
-A **Generation** binds the captured block-volume state, native ordered logs,
-named artifacts, and optional provenance into one immutable, inspectable
-version. Version FS separates compute from durable storage through immutable
-objects, persistent copy-on-write B+ trees, and transactional metadata.
-The original worker and its local cache need not survive; the Metadata
-Authority and durable object store must remain available.
+A **Generation** gives that checkpoint a single ID. It binds the workspace
+volume, ordered logs, named artifacts, and optional provenance into an
+immutable version. A new worker can inspect the recorded evidence or fork
+the workspace and continue with ordinary Linux tools, without copying the
+entire disk.
 
 **Status:** v0 MVP implementation and documented functional qualification
 are complete. This is not a claim of production readiness.
@@ -71,6 +69,33 @@ source-level merge semantics or a runtime's process-memory snapshot facility.
 
 ## Generation Model
 
+### Designing backward from a Generation
+
+Version FS starts with one guarantee. **Every retained Generation must be
+readable on its own**, even after the original worker disappears and the
+branch advances. A Generation is logically complete even when it shares
+most of its physical data with other versions.
+
+That guarantee and the cost of keeping many versions guide the storage design.
+
+| What a caller needs | How Version FS provides it |
+| --- | --- |
+| Open G1 after the branch advances to G2 | A branch is a movable reference. G1 keeps its own immutable roots, so reading it requires no replay of ancestor Generations. |
+| Recover the workspace and the evidence recorded with it | The Metadata Authority publishes a single descriptor binding the captured roots and optional provenance in one transaction. |
+| Fork a large workspace without copying its blocks | A fork references existing roots. Writes create new extents and copy only the affected paths in the persistent B+ tree. |
+| Replace a worker without accepting stale writes | The new worker fetches objects on demand. Writer leases and epochs fence the previous writer. |
+| Keep shared data alive when one branch disappears | Retention protects objects reachable from retained roots. v0 reports reachability and leaves physical deletion to future work. |
+
+The [block device](#architecture) gives Linux applications a familiar way
+to access one part of this state. Git, build tools, and editors use ext4
+over ublk. [Native logs](#native-durable-streams) and named artifacts can be
+read by Generation ID without mounting the volume.
+
+**Which state survives?** FLUSH and FUA make volume writes durable on the
+live branch. A checkpoint publishes a retained Generation. Recovery requires
+the Metadata Authority and durable object store. The worker's local cache
+is disposable. Unflushed writes can be lost.
+
 ### Inspect a workspace by Generation ID
 
 A single Generation ID identifies both the saved workspace and its recorded
@@ -126,33 +151,6 @@ This demonstrates worker-independent storage recovery and evidence inspection,
 not recovery from S3 alone or restoration of a running process. The test
 retains the Metadata Authority and object store. See the
 [operator runbooks](docs/runbooks.md) for lifecycle and recovery boundaries.
-
-### Where the advantages come from
-
-- **Cheap forks without copying the disk.** A fork publishes branch metadata
-  referencing existing immutable roots. It copies zero volume blocks at creation.
-  Subsequent writes create new extents and copy only the affected paths in a
-  persistent B+ tree; unchanged objects remain shared.
-- **Fast access without restoring a full image.** Each Generation describes a
-  complete logical state. A fresh worker resolves the root and fetches only the
-  map nodes and data blocks it needs. Reads do not replay ancestor Generations.
-  Initial access depends on the working set and cache, not a mandatory
-  full-volume download.
-- **Durable state independent of compute.** Changed extents are persisted in
-  object storage before the Metadata Authority publishes the new live root.
-  Successful FLUSH/FUA operations survive worker loss when both durable backends
-  remain available. Writer leases and epochs fence stale writers. Local caches
-  are disposable; unflushed writes are not guaranteed to survive.
-- **One version for state and evidence.** A Generation binds the volume,
-  native log and artifact roots, and provenance. Fork, inspect, roll back, or
-  promote a version without manually coordinating unrelated disk snapshots,
-  log exports, and artifact copies.
-- **Ordinary Linux tools, independent storage backends.** The ublk interface
-  exposes a standard block device, with ext4 as the qualified reference
-  filesystem. Immutable content-addressed objects live in Amazon S3, Google
-  Cloud Storage, or a local directory; the Metadata Authority currently uses
-  toy-kv-engine with WAL. The storage format is not tied to a VM image or a
-  particular sandbox provider.
 
 ### Example: one prepared workspace, many attempts
 
