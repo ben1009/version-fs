@@ -567,8 +567,8 @@ and the changes made while porting them.
 
 Version FS is source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE).
 You may use, modify, and redistribute it for purposes permitted by the license.
-For commercial use outside those permissions, obtain a separate written license
-from the copyright holder. Contact [Liu He](mailto:liuhe1009@gmail.com).
+For commercial use outside those permissions, contact the author to obtain a
+separate written license.
 
 Earlier versions released under [Apache 2.0](LICENSES/Apache-2.0.txt), including
 [commit 2e8adf92](https://github.com/ben1009/version-fs/tree/2e8adf924629ba821b65c178f6b33561f74c7452),
