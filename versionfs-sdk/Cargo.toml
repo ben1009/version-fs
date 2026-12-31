@@ -22,7 +22,7 @@ ublk-adapter = ["dep:libc", "dep:libublk"]
 [dependencies]
 getrandom = "=0.4.4"
 sha2 = "=0.11.3"
-thiserror = "=2.0.24"
+thiserror = "=2.0.27"
 versionfs-core = { path = "../versionfs-core" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
